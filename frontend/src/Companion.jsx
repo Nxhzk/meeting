@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { AnimatePresence, animate, motion, useMotionValue, useTransform } from 'motion/react';
 import { Icon, Menu, MenuItem, NavButton, Sheet, dayLabel, softSpring, spring, timeFormat, useToast } from './ui.jsx';
 import { chunkHtml, completedChunks, splitReply, typingDelay } from './chat-format.js';
@@ -13,7 +14,9 @@ import { apiUrl, request } from './recording/api.js';
 const SUGGESTIONS = ['最近有哪些待办快到期了？', '上次华东回款的会定了什么？', '明天上午 9 点提醒我看周报', '你记得我哪些习惯？'];
 
 // ------------------------------------------------------------ 全局连接（在 Workspace 里调用一次）
-const EMPTY_SEGMENT = () => ({ text: '', tools: [], thought: '', thought_ms: 0 });
+const EMPTY_SEGMENT = () => ({ text: '', tools: [], thought: '', thought_ms: 0, files: [] });
+const MAX_ATTACHMENTS = 5;
+const MAX_ATTACHMENT_MB = 30;
 
 /** 服务器快照 → 页面上的进行中回复。快照里是还没存成消息的各段。 */
 function fromSnapshot(snap, previous) {
@@ -72,7 +75,7 @@ export function useCompanion(enabled = true, owner = 'me') {
     const streaming = useRef(false);   // 事件流已连上并收到了快照：进行中的回复以事件流为准
     const resync = useRef(() => {});
 
-    useEffect(() => { writeStore(outboxKey, outbox.map(({ client_id, content, status, error }) => ({ client_id, content, status, error }))); }, [outbox, outboxKey]);
+    useEffect(() => { writeStore(outboxKey, outbox.map(({ client_id, content, attachments, status, error }) => ({ client_id, content, attachments, status, error }))); }, [outbox, outboxKey]);
 
     const reload = useCallback(async () => {
         const asked = epoch.current;
@@ -152,6 +155,9 @@ export function useCompanion(enabled = true, owner = 'me') {
                 const tool = { id: data.id, tool: data.tool, label: data.label, status: data.status };
                 return { ...last, tools: index >= 0 ? last.tools.map((t, i) => (i === index ? tool : t)) : [...last.tools, tool] };
             })));
+            // 小助理交出了一个成果文件：挂在当前这段回复下面
+            on('file', data => patch(data, l => editLast(l, last => ({ ...last,
+                files: (last.files || []).some(f => f.path === data.path) ? last.files : [...(last.files || []), data] }))));
             on('segment', data => patch(data, l => ({ ...l, segments: [...l.segments, EMPTY_SEGMENT()] })));
             // 插话：之前写出的部分已经存成消息（随后的 message 事件），进行中的回复从插话之后重新开始
             on('cut', data => patch(data, l => ({ ...l, segments: fromSnapshot(data.current)?.segments || [EMPTY_SEGMENT()], cut: l.cut + 1 })));
@@ -227,7 +233,8 @@ export function useCompanion(enabled = true, owner = 'me') {
         setOutbox(list => list.map(item => (item.client_id === next.client_id ? { ...item, status: 'sending' } : item)));
         let failure = null;
         try {
-            const data = await request('/api/assistant/messages', { method: 'POST', json: { text: next.content, client_id: next.client_id }, timeout: 45000 });
+            const data = await request('/api/assistant/messages', { method: 'POST', timeout: 45000,
+                json: { text: next.content, client_id: next.client_id, attachments: (next.attachments || []).map(a => a.id) } });
             const sent = data?.message;
             if (sent?.id) setState(s => ({ ...s, messages: upsert(s.messages, sent) }));
         } catch (error) {
@@ -244,11 +251,11 @@ export function useCompanion(enabled = true, owner = 'me') {
         if (state.loaded && outbox.some(item => item.status === 'queued')) pump();
     }, [state.loaded, outbox, pump]);
 
-    const send = useCallback(text => {
+    const send = useCallback((text, attachments = []) => {
         const content = text.trim();
-        if (!content) return;
+        if (!content && !attachments.length) return;
         wake.current();
-        setOutbox(items => [...items, { client_id: newClientId(), content, status: 'queued' }]);
+        setOutbox(items => [...items, { client_id: newClientId(), content, attachments, status: 'queued' }]);
     }, []);
     const retry = useCallback(clientId => {
         wake.current();
@@ -299,6 +306,171 @@ function CreditsSheet({ credits, open, onClose }) {
         </div>}
         <p style={{ marginTop: 14 }}>会议助手生成摘要和小助理聊天都会消耗积分。数字会在每次使用后自动更新。</p>
     </Sheet>;
+}
+
+// ------------------------------------------------------------ 附件和成果文件
+export function fileUrl(path, inline = false) {
+    return apiUrl(`/api/assistant/files?path=${encodeURIComponent(path)}${inline ? '&inline=1' : ''}`);
+}
+
+export function sizeText(size) {
+    if (size >= 1024 * 1024) return `${(size / 1024 / 1024).toFixed(1)} MB`;
+    if (size >= 1024) return `${Math.round(size / 1024)} KB`;
+    return `${size} B`;
+}
+
+function fileKind(name = '', mime = '') {
+    const ext = name.split('.').pop().toLowerCase();
+    if (mime.startsWith('image/')) return { icon: 'image', tone: 'image', label: '图片' };
+    if (ext === 'pdf') return { icon: 'doc', tone: 'pdf', label: 'PDF' };
+    if (['xls', 'xlsx', 'csv'].includes(ext)) return { icon: 'sheet', tone: 'sheet', label: ext === 'csv' ? 'CSV' : 'Excel' };
+    if (['doc', 'docx'].includes(ext)) return { icon: 'doc', tone: 'word', label: 'Word' };
+    if (['ppt', 'pptx'].includes(ext)) return { icon: 'doc', tone: 'ppt', label: 'PPT' };
+    return { icon: 'doc', tone: 'other', label: ext && ext.length <= 5 ? ext.toUpperCase() : '文件' };
+}
+
+/** 一个文件：图片显示缩略图（点开看大图），其他显示类型图标、文件名和大小（点开下载）。 */
+function FileCard({ file, mine, local }) {
+    const kind = fileKind(file.name, file.mime);
+    const image = kind.tone === 'image' && (local || file.path);
+    const href = file.path ? fileUrl(file.path, kind.tone === 'image') : undefined;
+    if (image) return <ImageThumb src={local || href} file={file} />;
+    const body = <>
+        <span className="file-icon" data-tone={kind.tone}><Icon name={kind.icon} /></span>
+        <span className="file-text"><span className="file-name">{file.name}</span>
+            <span className="file-sub">{kind.label} · {sizeText(file.size || 0)}</span></span>
+        {!mine && file.path && <Icon name="download" className="file-download" />}
+    </>;
+    if (!file.path) return <div className="file-card" data-mine={mine}>{body}</div>;
+    return <FileOpener file={file} className="file-card" mine={mine}>{body}</FileOpener>;
+}
+
+/** 点一下在线打开（不用下载、不用装别的 App）；预览页里可以再下载。 */
+function FileOpener({ file, className, mine, children }) {
+    const [open, setOpen] = useState(false);
+    return <>
+        <button type="button" className={className} data-mine={mine} onClick={() => setOpen(true)} aria-label={`打开 ${file.name}`}>{children}</button>
+        {createPortal(<AnimatePresence>{open && <FilePreview key="pv" file={file} onClose={() => setOpen(false)} />}</AnimatePresence>, document.body)}
+    </>;
+}
+
+// 文档内容放进禁用脚本的 iframe：Word 转出来的网页来自用户文件，不能让它在我们的页面里执行任何东西
+const FRAME_STYLE = `<meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'">
+<meta name="viewport" content="width=device-width, initial-scale=1"><style>
+body{margin:0;padding:16px;font:15px/1.65 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;color:#1c1c1e;background:#fff;word-break:break-word}
+img{max-width:100%;height:auto}h1,h2,h3{line-height:1.3}
+table{border-collapse:collapse;font-size:13.5px;margin:8px 0}td,th{border:1px solid #d1d1d6;padding:5px 8px;white-space:nowrap;vertical-align:top}
+tr:first-child td{background:#f2f2f7;font-weight:600}td p{margin:0}
+@media (prefers-color-scheme: dark){body{background:#1c1c1e;color:#f2f2f7}td,th{border-color:#3a3a3c}tr:first-child td{background:#2c2c2e}}
+</style>`;
+
+function FilePreview({ file, onClose }) {
+    const [data, setData] = useState(null);
+    const [error, setError] = useState('');
+    const [sheet, setSheet] = useState(0);
+    const [zoom, setZoom] = useState(false);   // PDF 页面：点一下放大到两倍，左右拖着看，再点一下复原
+    useEffect(() => {
+        let alive = true;
+        request(`/api/assistant/preview?path=${encodeURIComponent(file.path)}`, { timeout: 120000 })
+            .then(result => { if (alive) setData(result.preview); })
+            .catch(err => { if (alive) setError(err.data?.error || '没能打开这个文件，请下载后查看。'); });
+        return () => { alive = false; };
+    }, [file.path]);
+    useEffect(() => {
+        const key = event => { if (event.key === 'Escape') onClose(); };
+        const back = window.__jstBack;
+        window.__jstBack = () => { onClose(); return true; };   // 安卓返回键先关预览
+        window.addEventListener('keydown', key);
+        return () => { window.removeEventListener('keydown', key); window.__jstBack = back; };
+    }, [onClose]);
+    const page = n => apiUrl(`/api/assistant/preview/page?path=${encodeURIComponent(file.path)}&n=${n}`);
+    let body;
+    if (error) body = <div className="preview-empty"><Icon name="warning" /><p>{error}</p></div>;
+    else if (!data) body = <div className="preview-empty"><JstLoader size={34} /><p>正在打开…</p></div>;
+    else if (data.kind === 'image') body = <div className="preview-image"><img src={fileUrl(file.path, true)} alt={file.name} /></div>;
+    else if (data.kind === 'pages') body = <div className={`preview-pages${zoom ? ' zoomed' : ''}`} onClick={() => setZoom(z => !z)}>
+        {!zoom && <p className="preview-note">点页面可以放大</p>}
+        {Array.from({ length: data.pages }, (_, i) => <img key={i} src={page(i + 1)} alt={`第 ${i + 1} 页`} loading="lazy" />)}
+        {data.total > data.pages && <p className="preview-note">只显示了前 {data.pages} 页，共 {data.total} 页，完整内容请下载。</p>}
+    </div>;
+    else if (data.kind === 'html') body = <iframe className="preview-frame" sandbox="" title={file.name} srcDoc={FRAME_STYLE + data.html} />;
+    else if (data.kind === 'sheets') {
+        const current = data.sheets[Math.min(sheet, data.sheets.length - 1)];
+        body = <div className="preview-sheets">
+            {data.sheets.length > 1 && <div className="preview-tabs">{data.sheets.map((item, i) =>
+                <button key={i} type="button" data-active={i === sheet} onClick={() => setSheet(i)}>{item.name}</button>)}</div>}
+            <iframe className="preview-frame" sandbox="" title={current?.name} srcDoc={FRAME_STYLE + (current?.html || '')} />
+            {current?.more && <p className="preview-note">只显示了前 500 行，完整内容请下载。</p>}
+        </div>;
+    } else if (data.kind === 'slides') body = <div className="preview-slides">
+        {data.slides.map((lines, i) => <section key={i}><span>第 {i + 1} 页</span>{lines.length ? lines.map((line, j) => <p key={j}>{line}</p>) : <p className="muted">（这一页没有文字）</p>}</section>)}
+    </div>;
+    else if (data.kind === 'text') body = <pre className="preview-text">{data.text}{data.more ? '\n\n…（后面还有，完整内容请下载）' : ''}</pre>;
+    else body = <div className="preview-empty"><Icon name="doc" /><p>这种文件还不能在线查看，请下载后用手机上的 App 打开。</p></div>;
+    return <motion.div className="preview" initial={{ opacity: 0, y: 24 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: 24 }} transition={softSpring}>
+        <header className="preview-head glass glass-strong">
+            <NavButton icon="back" label="返回" onClick={onClose} />
+            <div className="preview-title"><strong>{file.name}</strong><small>{fileKind(file.name, file.mime).label} · {sizeText(file.size || 0)}</small></div>
+            <a className="preview-download" href={fileUrl(file.path)} download={file.name} aria-label="下载"><Icon name="download" /></a>
+        </header>
+        <div className="preview-body">{body}</div>
+    </motion.div>;
+}
+
+/** 图片缩略图：点开在页面里放大看（App 里不跳走），可以下载原图。 */
+function ImageThumb({ src, file }) {
+    const [open, setOpen] = useState(false);
+    useEffect(() => {
+        if (!open) return undefined;
+        const key = event => { if (event.key === 'Escape') setOpen(false); };
+        const back = window.__jstBack;
+        window.__jstBack = () => { setOpen(false); return true; };   // 安卓返回键先关大图
+        window.addEventListener('keydown', key);
+        return () => { window.removeEventListener('keydown', key); window.__jstBack = back; };
+    }, [open]);
+    return <>
+        <button type="button" className="file-thumb" aria-label={`查看 ${file.name}`} onClick={() => setOpen(true)}>
+            <img src={src} alt={file.name} loading="lazy" />
+        </button>
+        {createPortal(<AnimatePresence>
+            {open && <motion.div className="lightbox" key="lb" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
+                onClick={() => setOpen(false)}>
+                <motion.img src={src} alt={file.name} initial={{ scale: .92 }} animate={{ scale: 1 }} exit={{ scale: .92 }} transition={softSpring} />
+                <div className="lightbox-bar" onClick={event => event.stopPropagation()}>
+                    {file.path && <a className="btn btn-gray btn-small" href={fileUrl(file.path)} download={file.name}><Icon name="download" />下载原图</a>}
+                    <button type="button" className="btn btn-gray btn-small" onClick={() => setOpen(false)}><Icon name="close" />关闭</button>
+                </div>
+            </motion.div>}
+        </AnimatePresence>, document.body)}
+    </>;
+}
+
+function FileCards({ files, mine, animate: fresh }) {
+    if (!files?.length) return null;
+    return <motion.div className="msg file-cards" data-mine={mine}
+        initial={fresh ? { opacity: 0, y: 12, scale: .98 } : false} animate={{ opacity: 1, y: 0, scale: 1 }} transition={softSpring}>
+        {files.map(file => <FileCard key={file.path || file.id || file.name} file={file} mine={mine} />)}
+    </motion.div>;
+}
+
+/** 输入框上方：选好、正在上传的附件，可以删掉。 */
+function AttachmentTray({ picks, onRemove }) {
+    if (!picks.length) return null;
+    return <div className="composer-tray">
+        <AnimatePresence initial={false}>
+            {picks.map(pick => {
+                const kind = fileKind(pick.name, pick.mime);
+                return <motion.div key={pick.key} className="tray-item" data-status={pick.status} layout
+                    initial={{ opacity: 0, scale: .8 }} animate={{ opacity: 1, scale: 1 }} exit={{ opacity: 0, scale: .8 }} transition={spring}>
+                    {pick.url ? <img src={pick.url} alt="" /> : <span className="file-icon" data-tone={kind.tone}><Icon name={kind.icon} /></span>}
+                    <span className="tray-text"><span className="file-name">{pick.name}</span>
+                        <span className="file-sub">{pick.status === 'uploading' ? '上传中…' : pick.status === 'failed' ? (pick.error || '没传上') : sizeText(pick.size)}</span></span>
+                    {pick.status === 'uploading' && <JstLoader size={16} />}
+                    <button type="button" className="tray-remove" aria-label={`移除 ${pick.name}`} onClick={() => onRemove(pick.key)}><Icon name="close" /></button>
+                </motion.div>;
+            })}
+        </AnimatePresence>
+    </div>;
 }
 
 // ------------------------------------------------------------ 消息
@@ -420,6 +592,37 @@ export function CompanionPage({ companion, openMeeting, onBack, onGrab, meetingB
     const voiceMode = inputMode === 'voice';
     const [creditsOpen, setCreditsOpen] = useState(false);
     const { messages, running, live, credits, unread, loaded, outbox } = companion;
+
+    // ---- 附件：选好就开始上传，发送时带上传好的编号
+    const picker = useRef(null);
+    const [picks, setPicks] = useState([]);   // [{ key, name, size, mime, url, status: uploading|done|failed, item, error }]
+    const uploading = picks.some(p => p.status === 'uploading');
+    const ready = picks.filter(p => p.status === 'done');
+    function choose(event) {
+        const files = Array.from(event.target.files || []);
+        event.target.value = '';
+        if (!files.length) return;
+        const room = MAX_ATTACHMENTS - picks.length;
+        if (files.length > room) toast(`一条消息最多带 ${MAX_ATTACHMENTS} 个附件`, 'bad');
+        for (const file of files.slice(0, Math.max(0, room))) {
+            if (file.size > MAX_ATTACHMENT_MB * 1024 * 1024) { toast(`${file.name} 超过 ${MAX_ATTACHMENT_MB}MB，换个小一点的`, 'bad'); continue; }
+            const key = newClientId();
+            const url = file.type.startsWith('image/') ? URL.createObjectURL(file) : null;
+            setPicks(list => [...list, { key, name: file.name, size: file.size, mime: file.type, url, status: 'uploading' }]);
+            const form = new FormData();
+            form.append('file', file, file.name);
+            request('/api/assistant/attachments', { method: 'POST', form, timeout: 180000 })
+                .then(data => setPicks(list => list.map(p => (p.key === key ? { ...p, status: 'done', item: data.attachment } : p))))
+                .catch(error => setPicks(list => list.map(p => (p.key === key ? { ...p, status: 'failed', error: error.data?.error || '没传上' } : p))));
+        }
+    }
+    function removePick(key) {
+        setPicks(list => {
+            const gone = list.find(p => p.key === key);
+            if (gone?.url) URL.revokeObjectURL(gone.url);
+            return list.filter(p => p.key !== key);
+        });
+    }
 
     // ---- 拟人的发送节奏：由程序控制，不由模型控制
     // 回复期间：写完的段落/整句一条条发出来，每条之前「正在输入」一会儿；
@@ -598,11 +801,14 @@ export function CompanionPage({ companion, openMeeting, onBack, onGrab, meetingB
     // 发送：马上显示在列表里并清空输入框，由 useCompanion 按顺序发出；连点、狂按回车也只会一条条发
     function send(value = text) {
         const content = value.trim();
-        if (!content) return;
+        if (uploading) { toast('附件还在上传，稍等一下', 'bad'); return; }
+        if (!content && !ready.length) return;
         if (content.length > 4000) { toast('一条消息最多 4000 字', 'bad'); return; }
         stick.current = true;        // 发出去就跟着最新的消息走（哪怕之前在往上翻）
         instantUntil.current = performance.now() + 1500;
-        companion.send(content);
+        companion.send(content, ready.map(p => p.item));
+        for (const p of picks) if (p.url) URL.revokeObjectURL(p.url);
+        setPicks([]);
         if (value === text) { setText(''); requestAnimationFrame(resize); }
     }
 
@@ -643,19 +849,30 @@ export function CompanionPage({ companion, openMeeting, onBack, onGrab, meetingB
         if (day !== lastDay) { items.push(<div className="day-sep" key={`d-${message.id}`}><span>{day}</span></div>); lastDay = day; }
         const time = timeFormat.format(new Date(message.created_at));
         if (message.role === 'user') {
-            items.push(<Bubbles key={message.meta?.client_id || message.id} chunks={[message.content]} mine time={time} kind={message.kind}
-                meta={message.kind === 'steer' ? '插话 · ' : ''} animate={!seen.current?.has(message.id)} onMeeting={openMeeting} />);
+            const fresh = !seen.current?.has(message.id);
+            items.push(<div className="msg-group" key={message.meta?.client_id || message.id}>
+                <FileCards files={message.meta?.attachments} mine animate={fresh} />
+                {message.content
+                    ? <Bubbles chunks={[message.content]} mine time={time} kind={message.kind}
+                        meta={message.kind === 'steer' ? '插话 · ' : ''} animate={fresh} onMeeting={openMeeting} />
+                    : <span className="msg-meta mine">{time}</span>}
+            </div>);
             continue;
         }
         const chunks = splitReply(message.content);
+        const files = message.meta?.files;
         const shown = revealed[message.id] ?? chunks.length;
-        if (shown === 0) continue;
+        if (shown === 0 && chunks.length) continue;
         items.push(<div className="msg-group" key={message.id}>
             <ThoughtStream text={message.meta?.thought?.text} ms={(message.meta?.thought?.seconds || 0) * 1000} />
             {!message.meta?.thought && <ToolLine tools={message.meta?.tools} />}
             <Bubbles chunks={chunks.slice(0, shown)} mine={false} time={time} kind={message.kind} label={proactiveLabel(message)}
-                meta={message.meta?.stopped ? '已停止 · ' : ''} done={shown >= chunks.length}
+                meta={message.meta?.stopped ? '已停止 · ' : ''} done={shown >= chunks.length && !files?.length}
                 animate={revealed[message.id] !== undefined} onMeeting={openMeeting} />
+            {shown >= chunks.length && files?.length > 0 && <>
+                <FileCards files={files} mine={false} animate={revealed[message.id] !== undefined} />
+                <span className="msg-meta">{time}</span>
+            </>}
         </div>);
     }
     if (live) {
@@ -665,20 +882,24 @@ export function CompanionPage({ companion, openMeeting, onBack, onGrab, meetingB
             // 一次回复只有一个思考区：从开始干活到开始写回答，一直展开（中间几轮思考、查资料都流进去），
             // 开始写回答时才收起一次——不会随着每轮思考反复展开、收起
             const working = i === live.segments.length - 1 && !segment.text.trim() && (live.thinking || Boolean(segment.thought));
-            if (!count && !segment.tools.length && !segment.thought && !working) return;
+            if (!count && !segment.tools.length && !segment.thought && !working && !segment.files?.length) return;
             items.push(<div className="msg-group" key={`live-${i}`}>
                 <ThoughtStream text={segment.thought} ms={segment.thought_ms} active={working} />
                 {!segment.thought && <ToolLine tools={segment.tools} />}
                 {count > 0 && <Bubbles chunks={done.slice(0, count)} mine={false} done={false} animate onMeeting={openMeeting} />}
+                <FileCards files={segment.files} mine={false} animate />
             </div>);
         });
     }
     // 还没被服务器确认的消息：排在最后（发送中、等待发送；没发出去的可以重发或改了再发）
     for (const item of outbox) {
         const failed = item.status === 'failed';
+        const status = item.status === 'queued' ? '等待发送' : item.status === 'sending' ? '发送中…' : '';
         items.push(<div className="msg-group outbox" key={item.client_id} data-status={item.status}>
-            <Bubbles chunks={[item.content]} mine animate onMeeting={openMeeting} done={!failed}
-                meta={item.status === 'queued' ? '等待发送' : item.status === 'sending' ? '发送中…' : ''} time="" />
+            <FileCards files={item.attachments} mine animate />
+            {item.content
+                ? <Bubbles chunks={[item.content]} mine animate onMeeting={openMeeting} done={!failed} meta={status} time="" />
+                : !failed && <span className="msg-meta mine">{status}</span>}
             {failed && <div className="outbox-failed">
                 <span><Icon name="warning" />{item.error || '没有发出去'}</span>
                 <button type="button" onClick={() => companion.retry(item.client_id)}>重发</button>
@@ -724,7 +945,13 @@ export function CompanionPage({ companion, openMeeting, onBack, onGrab, meetingB
             </div>
         </div>
 
-        <form ref={composerRef} className={`composer glass glass-strong${voiceMode ? ' voice-mode' : ''}`} onSubmit={event => { event.preventDefault(); send(); }}>
+        <form ref={composerRef} className={`composer glass glass-strong${voiceMode ? ' voice-mode' : ''}${picks.length ? ' has-tray' : ''}`} onSubmit={event => { event.preventDefault(); send(); }}>
+            <AttachmentTray picks={picks} onRemove={removePick} />
+            <input ref={picker} type="file" multiple hidden onChange={choose}
+                accept="image/*,.pdf,.doc,.docx,.xls,.xlsx,.csv,.ppt,.pptx,.txt,.md,.zip,.json" />
+            <motion.button type="button" className="composer-btn attach" aria-label="添加附件" whileTap={{ scale: .9 }}
+                disabled={picks.length >= MAX_ATTACHMENTS} onClick={() => picker.current?.click()}>
+                <Icon name="paperclip" /></motion.button>
             {voiceMode
                 ? <HoldToTalk blockedReason={meetingBusy ? '正在开会录音，麦克风被占用，会议结束后再用语音输入。' : ''}
                     onError={message => toast(message, 'bad')}
@@ -733,18 +960,19 @@ export function CompanionPage({ companion, openMeeting, onBack, onGrab, meetingB
                     onChange={event => { setText(event.target.value); resize(); }}
                     onKeyDown={event => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); send(); } }} />}
             <AnimatePresence mode="popLayout" initial={false}>
-                {running && (!live.waiting || live.queue != null) && (voiceMode || !text.trim())
+                {running && (!live.waiting || live.queue != null) && (voiceMode || !text.trim()) && !ready.length
                     && <motion.button key="stop" type="button" className="composer-btn stop" aria-label={stopping ? '正在停止' : '停止'} onClick={stop} disabled={stopping}
                         initial={{ scale: .5, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} exit={{ scale: .5, opacity: 0 }} transition={spring}>
                         <Icon name="stop" /></motion.button>}
-                {!voiceMode && text.trim()
-                    ? <motion.button key="send" type="submit" className="composer-btn" aria-label="发送"
-                        initial={{ scale: .5, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} exit={{ scale: .5, opacity: 0 }} transition={spring}>
-                        <Icon name="up" /></motion.button>
-                    : <motion.button key={voiceMode ? 'keyboard' : 'voice'} type="button" className="composer-btn mode"
+                {(voiceMode || !text.trim())
+                    && <motion.button key={voiceMode ? 'keyboard' : 'voice'} type="button" className="composer-btn mode"
                         aria-label={voiceMode ? '切换到键盘输入' : '切换到语音输入'} onClick={() => setInputMode(voiceMode ? 'text' : 'voice')}
                         initial={{ scale: .5, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} exit={{ scale: .5, opacity: 0 }} transition={spring}>
                         <Icon name={voiceMode ? 'keyboard' : 'voice'} /></motion.button>}
+                {((!voiceMode && text.trim()) || ready.length > 0)
+                    && <motion.button key="send" type="submit" className="composer-btn" aria-label="发送" disabled={uploading}
+                        initial={{ scale: .5, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} exit={{ scale: .5, opacity: 0 }} transition={spring}>
+                        <Icon name="up" /></motion.button>}
             </AnimatePresence>
         </form>
 

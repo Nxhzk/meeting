@@ -8,7 +8,7 @@ from flask import Blueprint, Response, jsonify, request, stream_with_context
 from flask_login import current_user, login_required
 
 from src.models.companion import CompanionMessage
-from src.services.companion import credits, hub, service
+from src.services.companion import credits, hub, service, workspace
 
 companion_bp = Blueprint('companion', __name__, url_prefix='/api/assistant')
 PAGE = 40
@@ -60,14 +60,27 @@ def send():
     client_id = data.get('client_id') if isinstance(data, dict) else None
     if not isinstance(client_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{8,64}', client_id):
         client_id = None
+    if text is None:
+        text = ''
     if isinstance(text, str):
         text = _CONTROL.sub('', text)   # 看不见的控制字符（\0 等）不算内容，也不送给模型
-    if not isinstance(text, str) or not text.strip():
+    ids = data.get('attachments') if isinstance(data, dict) else None
+    ids = ids if isinstance(ids, list) else []
+    if len(ids) > workspace.MAX_FILES_PER_MESSAGE:
+        return _json({'error': f'一条消息最多带 {workspace.MAX_FILES_PER_MESSAGE} 个附件。'}, 400)
+    attachments = []
+    for attachment_id in ids:
+        item = workspace.attachment(current_user.id, attachment_id)
+        if item is None:
+            return _json({'error': '有附件找不到了，请重新选择。'}, 400)
+        if all(a['id'] != item['id'] for a in attachments):
+            attachments.append(item)
+    if not isinstance(text, str) or (not text.strip() and not attachments):
         return _json({'error': '说点什么吧。'}, 400)
     if len(text) > 4000:
         return _json({'error': '一条消息最多 4000 字。'}, 400)
     try:
-        message = service.send(current_user.id, text, client_id)
+        message = service.send(current_user.id, text, client_id, attachments=attachments)
     except service.Busy as exc:
         return _json({'error': str(exc)}, 409)
     except Exception as exc:
@@ -76,6 +89,61 @@ def send():
             return _json({'error': str(exc)}, 503)
         raise
     return _json({'message': service.message_json(message)}, 201)
+
+
+@companion_bp.post('/attachments')
+@login_required
+def upload_attachment():
+    """上传一个附件到小助理工作区，返回编号；发消息时带上编号。"""
+    upload = request.files.get('file')
+    if upload is None or not upload.filename:
+        return _json({'error': '没有收到文件。'}, 400)
+    try:
+        item = workspace.save_attachment(current_user.id, upload.filename, upload.stream)
+    except workspace.WorkspaceError as error:
+        return _json({'error': str(error)}, 400)
+    return _json({'attachment': item}, 201)
+
+
+@companion_bp.get('/files')
+@login_required
+def download_file():
+    """下载工作区里的文件：附件、成果文件。只能是自己的工作区。"""
+    from flask import send_file
+    real = workspace.resolve(current_user.id, request.args.get('path'))
+    if real is None or not real.is_file():
+        return _json({'error': '文件不存在，可能已经清空了。'}, 404)
+    inline = request.args.get('inline') == '1' and (workspace.describe(current_user.id, str(real))['mime'].startswith('image/'))
+    response = send_file(real, as_attachment=not inline, download_name=real.name, max_age=0)
+    response.headers['Cache-Control'] = 'private, no-store'
+    response.headers['X-Content-Type-Options'] = 'nosniff'
+    if not inline:
+        response.headers['Content-Security-Policy'] = "default-src 'none'; sandbox"
+    return response
+
+
+@companion_bp.get('/preview')
+@login_required
+def preview_file():
+    """在线查看工作区里的文件：PDF 渲染成图片、Word 转网页、表格转表格、PPT 列文字。"""
+    from src.services.companion import preview
+    try:
+        return _json({'preview': preview.build(current_user.id, request.args.get('path'))})
+    except preview.PreviewError as error:
+        return _json({'error': str(error)}, 422)
+
+
+@companion_bp.get('/preview/page')
+@login_required
+def preview_page():
+    from flask import send_file
+    from src.services.companion import preview
+    page = preview.page_path(current_user.id, request.args.get('path'), request.args.get('n', type=int) or 0)
+    if page is None:
+        return _json({'error': '这一页还没准备好。'}, 404)
+    response = send_file(page, mimetype='image/png', max_age=0)
+    response.headers['Cache-Control'] = 'private, max-age=3600'
+    return response
 
 
 @companion_bp.post('/transcribe')

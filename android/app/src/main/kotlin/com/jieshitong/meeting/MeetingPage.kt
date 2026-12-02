@@ -83,4 +83,12 @@ object MeetingPage {
         </style></head><body><main><h1>暂时连不上会议服务</h1>
         <p>请检查网络后重试。上次未保存的录音可在联网后尝试恢复。</p>
         <a href="${android.text.TextUtils.htmlEncode(HOME)}">重新连接</a></main></body></html>"""
+
+    /** 下载文件名：优先用 Content-Disposition 里的 filename*（UTF-8 中文名），再退回系统的猜测。 */
+    fun downloadName(url: String, contentDisposition: String?, mimetype: String?): String {
+        val star = contentDisposition?.let { Regex("filename\\*=UTF-8''([^;]+)", RegexOption.IGNORE_CASE).find(it)?.groupValues?.get(1) }
+        val decoded = star?.let { try { java.net.URLDecoder.decode(it.replace("+", "%2B"), "UTF-8") } catch (_: Exception) { null } }
+        val name = decoded ?: android.webkit.URLUtil.guessFileName(url, contentDisposition, mimetype)
+        return name.replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001f]"), "_").trim().ifEmpty { "download" }.take(120)
+    }
 }

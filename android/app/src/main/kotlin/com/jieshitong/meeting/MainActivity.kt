@@ -6,7 +6,13 @@ import android.content.Intent
 import android.content.res.Configuration
 import android.net.Uri
 import android.os.Bundle
+import android.app.DownloadManager
+import android.os.Build
+import android.os.Environment
 import android.webkit.CookieManager
+import android.webkit.ValueCallback
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.IntentFilter
@@ -63,6 +69,22 @@ class MainActivity : AppCompatActivity() {
     private lateinit var setup: SetupSheet
     private var phase = "idle"
     private var pendingEnd = false
+    private lateinit var updater: AppUpdater
+
+    // ---- 小助理附件：网页里点「添加附件」时打开系统的文件选择器
+    private var fileCallback: ValueCallback<Array<Uri>>? = null
+    private val pickFiles = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val callback = fileCallback ?: return@registerForActivityResult
+        fileCallback = null
+        val data = result.data
+        val uris = mutableListOf<Uri>()
+        if (result.resultCode == RESULT_OK && data != null) {
+            val clip = data.clipData
+            if (clip != null) for (i in 0 until clip.itemCount) clip.getItemAt(i).uri?.let(uris::add)
+            else data.data?.let(uris::add)
+        }
+        callback.onReceiveValue(if (uris.isEmpty()) null else uris.toTypedArray())
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -80,6 +102,7 @@ class MainActivity : AppCompatActivity() {
         ContextCompat.registerReceiver(this, recorderStatus, IntentFilter(NativeRecordingService.ACTION_STATUS), ContextCompat.RECEIVER_NOT_EXPORTED)
         CompanionWorker.schedule(this)
         setup = SetupSheet(this)
+        updater = AppUpdater(this) { recordingBusy() }
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -197,6 +220,46 @@ class MainActivity : AppCompatActivity() {
         web.webChromeClient = object : WebChromeClient() {
             override fun onPermissionRequest(request: PermissionRequest) {
                 runOnUiThread { answerPermission(request) }
+            }
+
+            override fun onShowFileChooser(view: WebView, callback: ValueCallback<Array<Uri>>, params: FileChooserParams): Boolean {
+                if (!MeetingPage.isPage(view.url?.let(Uri::parse))) return false
+                fileCallback?.onReceiveValue(null)
+                fileCallback = callback
+                val intent = Intent(Intent.ACTION_GET_CONTENT)
+                    .addCategory(Intent.CATEGORY_OPENABLE)
+                    .setType("*/*")
+                    .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, params.mode == FileChooserParams.MODE_OPEN_MULTIPLE)
+                return try {
+                    pickFiles.launch(Intent.createChooser(intent, "选择附件"))
+                    true
+                } catch (_: ActivityNotFoundException) {
+                    fileCallback = null
+                    false
+                }
+            }
+        }
+
+        // 小助理的附件、成果文件：交给系统下载管理器，下完在通知栏点开
+        web.setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
+            val uri = Uri.parse(url)
+            if (uri.scheme != "https" && !BuildConfig.DEBUG || !MeetingPage.isPage(uri)) return@setDownloadListener
+            val name = MeetingPage.downloadName(url, contentDisposition, mimetype)
+            val request = DownloadManager.Request(uri)
+                .addRequestHeader("Cookie", cookie())
+                .addRequestHeader("User-Agent", userAgent)
+                .setMimeType(mimetype)
+                .setTitle(name)
+                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+            // Android 10 起放进公共的「下载」目录不需要存储权限；更早的版本放在 App 自己的目录
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name)
+            else request.setDestinationInExternalFilesDir(this, Environment.DIRECTORY_DOWNLOADS, name)
+            try {
+                (getSystemService(DOWNLOAD_SERVICE) as DownloadManager).enqueue(request)
+                Toast.makeText(this, "正在下载 $name，下完在通知栏点开", Toast.LENGTH_SHORT).show()
+            } catch (error: Exception) {
+                Log.w("MainActivity", "download failed", error)
+                Toast.makeText(this, "没能下载 $name", Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -370,6 +433,7 @@ class MainActivity : AppCompatActivity() {
         // The WebView is deliberately never paused: pausing it would stop
         // the recording when the screen locks.
         setup.showIfNeeded()
+        updater.checkSoon()
     }
 
     override fun onStop() {

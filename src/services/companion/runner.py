@@ -17,13 +17,16 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from urllib.parse import urlparse
 
 from src.services.meeting_assistant import runner as base
 from src.services import assistant_capacity as capacity
-from src.services.companion import hub, tokens
+from src.services.companion import hub, tokens, workspace
 
 logger = logging.getLogger(__name__)
-TOOLS = ('read', 'meeting_api', 'web_search')
+TOOLS = ('read', 'bash', 'write', 'edit', 'meeting_api', 'web_search', 'parse_document', 'attach_file')
+# 腾讯云服务器上腾讯镜像解析到内网 169.254.0.3，沙箱按设计拦截内网地址，所以用阿里云的公网镜像
+PIP_INDEX = os.environ.get('COMPANION_PIP_INDEX', 'https://mirrors.aliyun.com/pypi/simple/')
 
 _lock = threading.Lock()
 _runs = {}    # user_id -> CompanionRun
@@ -110,6 +113,8 @@ class CompanionRun:
         self._send_lock = threading.Lock()
         self.process = None
         self.work = Path(tempfile.mkdtemp(prefix='jst-companion-', dir=self.settings.work_root)).resolve()
+        self.workspace = workspace.path(user_id).resolve()
+        self._tool_args = {}
 
     # ---------------------------------------------------------------- 启动
     def _prepare(self):
@@ -118,19 +123,25 @@ class CompanionRun:
             (self.work / sub).mkdir(parents=True, exist_ok=True)
         self.session_file = self.work / 'session' / 'session.jsonl'
         if self.session_jsonl:
-            base._write(self.session_file, base._session_with_cwd(self.session_jsonl, self.work / 'tmp'))
+            base._write(self.session_file, base._session_with_cwd(self.session_jsonl, self.workspace))
         base._write(self.work / 'agent' / 'models.json', json.dumps(base._models_json(s), ensure_ascii=False))
         base._write(self.work / 'agent' / 'settings.json', json.dumps({
             'compaction': {'enabled': True}, 'retry': {'enabled': True, 'maxRetries': 3}, 'quietStartup': True,
             'steeringMode': 'all',
         }))
+        venv = workspace.ensure_venv(self.user_id)
         base._write(self.work / 'state' / 'run.json', json.dumps({
             'apiBase': s.internal_url, 'token': self.token, 'skillsDir': str(s.skills_dir),
-            'maxOutputTokens': s.max_tokens,
+            'maxOutputTokens': s.max_tokens, 'workspace': str(self.workspace),
+            'shell': {'venv': str(venv), 'pipIndex': PIP_INDEX, 'tmp': str(self.work / 'tmp')},
         }))
         if s.sandbox == 'srt':
             srt = base._srt_settings(s, self.work)
             srt['network']['allowedDomains'].append(base._network_target(s.internal_url))
+            # 脚本能读写的只有这位用户的工作区；能连的外网只多一个 PyPI 镜像（装库用）
+            srt['network']['allowedDomains'].append(f'{urlparse(PIP_INDEX).hostname}:443')
+            srt['filesystem']['allowRead'] += [str(self.workspace)] + _python_dirs()
+            srt['filesystem']['allowWrite'].append(str(self.workspace))
             base._write(self.work / 'state' / 'srt.json', json.dumps(srt, ensure_ascii=False))
 
     def _command(self):
@@ -173,7 +184,7 @@ class CompanionRun:
                 'PI_TELEMETRY': '0', 'MEETING_COMPANION_RUN': str(self.work / 'state' / 'run.json'),
                 base.API_KEY_ENV: self.settings.api_key,
             }
-            self.process = subprocess.Popen(self._command(), cwd=self.work / 'tmp', env=env, stdin=subprocess.PIPE,
+            self.process = subprocess.Popen(self._command(), cwd=self.workspace, env=env, stdin=subprocess.PIPE,
                                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
         except Exception:
             # 没起来：撤掉登记、还回名额，不然这个用户会一直显示「正在回复」
@@ -233,11 +244,20 @@ class CompanionRun:
         """这次回复现在的样子：还没保存成消息的各段文字和工具调用。调用方须持有 hub.guard。"""
         if self.proactive or self.ended:
             return None
-        segments = [dict(seg, tools=[dict(t) for t in seg['tools']], thought=seg['thought'][-THOUGHT_SNAPSHOT:])
-                    for seg in self.segments]
+        segments = [dict(seg, tools=[dict(t) for t in seg['tools']], thought=seg['thought'][-THOUGHT_SNAPSHOT:],
+                         files=self._file_cards(seg['files'])) for seg in self.segments]
         segments.append(dict(self.current, tools=[dict(t) for t in self.current['tools']],
-                             thought=self.current['thought'][-THOUGHT_SNAPSHOT:]))
+                             thought=self.current['thought'][-THOUGHT_SNAPSHOT:], files=self._file_cards(self.current['files'])))
         return {'run': self.id, 'segments': segments, 'thinking': self.thinking, 'stopping': self.aborted}
+
+    def _file_cards(self, paths):
+        cards = []
+        for rel in dict.fromkeys(paths):
+            try:
+                cards.append(workspace.describe(self.user_id, rel))
+            except workspace.WorkspaceError:
+                continue
+        return cards
 
     def take(self, *, keep_running=False):
         """取走还没保存的段落（由调用方存成消息）。调用方须持有 hub.guard。
@@ -249,14 +269,14 @@ class CompanionRun:
         if keep_running:
             done = [t for t in self.current['tools'] if t['status'] != 'running']
             running = [t for t in self.current['tools'] if t['status'] == 'running']
-            if self.current['text'].strip() or done:
+            if self.current['text'].strip() or done or self.current['files']:
                 taken.append({**self.current, 'tools': done})
             self.current = _segment(tools=running)
         else:
-            if self.current['text'].strip() or self.current['tools']:
+            if self.current['text'].strip() or self.current['tools'] or self.current['files']:
                 taken.append(self.current)
             self.current = _segment()
-        return [seg for seg in taken if seg['text'].strip() or seg['tools']]
+        return [seg for seg in taken if seg['text'].strip() or seg['tools'] or seg['files']]
 
     # ---------------------------------------------------------------- 事件
     def _publish(self, event, data):
@@ -264,7 +284,7 @@ class CompanionRun:
             hub.publish(self.user_id, event, {**data, 'run': self.id})
 
     def _flush_segment(self):
-        if self.current['text'].strip() or self.current['tools']:
+        if self.current['text'].strip() or self.current['tools'] or self.current['files']:
             self.segments.append(self.current)
         self.current = _segment()
         self._work_since = None
@@ -334,6 +354,7 @@ class CompanionRun:
                     self.current['text'] += '\n\n'
         elif kind == 'tool_execution_start':
             tool = {'id': event.get('toolCallId'), 'tool': event.get('toolName'), 'label': _label(event), 'status': 'running'}
+            self._tool_args[tool['id']] = event.get('args') or {}
             self.current['tools'].append(tool)
             if not self.current['text'].strip():
                 # 查资料的步骤也按先后顺序写进思考流（和思考文字在同一个区域里，不另外冒出来）
@@ -344,6 +365,13 @@ class CompanionRun:
                 self._push_thought(time.monotonic())
             self._publish('tool', tool)
         elif kind == 'tool_execution_end':
+            args = self._tool_args.pop(event.get('toolCallId'), {})
+            if event.get('toolName') == 'attach_file' and not event.get('isError') and args.get('path'):
+                self.current.setdefault('files', []).append(str(args['path']))
+                try:
+                    self._publish('file', workspace.describe(self.user_id, str(args['path'])))
+                except workspace.WorkspaceError:
+                    pass
             for tool in self.current['tools']:
                 if tool['id'] == event.get('toolCallId'):
                     tool['status'] = 'error' if event.get('isError') else 'ok'
@@ -434,7 +462,25 @@ THOUGHT_SNAPSHOT = 2000   # 页面刷新时接上的思考内容（只要够填�
 
 
 def _segment(tools=None):
-    return {'text': '', 'tools': tools or [], 'thought': '', 'thought_ms': 0}
+    return {'text': '', 'tools': tools or [], 'thought': '', 'thought_ms': 0, 'files': []}
+
+
+def _python_dirs():
+    """公共库和 Python 本身所在目录（可能在 /opt 下，沙箱默认读不到）。"""
+    dirs = []
+    lib = workspace.shared_lib()
+    if lib:
+        dirs.append(str(Path(lib).resolve()))
+    python = Path(shutil.which(workspace.base_python()) or workspace.base_python()).resolve()
+    prefix = python.parent.parent
+    if str(prefix) not in ('/', '/usr'):
+        dirs.append(str(prefix))
+    return dirs
+
+
+def _short(path):
+    name = os.path.basename(str(path or '').rstrip('/')) or str(path or '')
+    return name if len(name) <= 30 else name[:14] + '…' + name[-14:]
 
 
 def _label(event):
@@ -443,9 +489,22 @@ def _label(event):
     if event.get('toolName') == 'web_search':
         query = ' '.join(str(args.get('query') or '').split())
         return f'联网搜索：{query[:30]}' if query else '联网搜索'
-    if event.get('toolName') == 'read':
+    name = event.get('toolName')
+    if name == 'read':
         path = str(args.get('path') or '')
-        return '查看用法说明' if 'meeting-api' in path else '查看自己的角色说明' if 'assistant-companion' in path else '读取说明'
+        if 'meeting-api' in path:
+            return '查看用法说明'
+        if 'assistant-companion' in path:
+            return '查看自己的角色说明'
+        return f'查看 {_short(path)}'
+    if name == 'bash':
+        return '运行脚本'
+    if name in ('write', 'edit'):
+        return f'写文件 {_short(args.get("path"))}'
+    if name == 'parse_document':
+        return f'解析 {_short(args.get("path"))}'
+    if name == 'attach_file':
+        return f'交出文件 {_short(args.get("path"))}'
     method = str(args.get('method') or 'GET').upper()
     path = str(args.get('path') or '')
     head = path.split('?')[0]

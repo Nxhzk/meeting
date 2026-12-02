@@ -31,7 +31,7 @@ async function refreshCsrf() {
     await refreshInFlight;
 }
 
-export async function request(path, { method = 'GET', json, blob, contentType, timeout = 12000 } = {}) {
+export async function request(path, { method = 'GET', json, blob, form, contentType, timeout = 12000 } = {}) {
     const headers = { Accept: 'application/json' };
     if (json !== undefined) headers['Content-Type'] = 'application/json';
     if (blob) headers['Content-Type'] = contentType || 'application/octet-stream';
@@ -41,7 +41,7 @@ export async function request(path, { method = 'GET', json, blob, contentType, t
         if (method !== 'GET') headers['X-CSRFToken'] = token;
         const response = await fetch(`${prefix}${path}`, {
             method, headers, cache: 'no-store', signal: controller.signal,
-            credentials: 'same-origin', body: blob ?? (json === undefined ? undefined : JSON.stringify(json)),
+            credentials: 'same-origin', body: form ?? blob ?? (json === undefined ? undefined : JSON.stringify(json)),   // 表单（上传文件）由浏览器自己加 Content-Type
         });
         if (response.redirected && new URL(response.url).pathname === `${prefix}/login`) throw new RequestError(401);
         if (response.status === 204) return null;

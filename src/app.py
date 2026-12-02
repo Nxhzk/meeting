@@ -1090,6 +1090,7 @@ from src.api.meetings import meetings_bp
 from src.api.meeting_assistant import assistant_bp
 from src.api.companion import companion_bp
 from src.api.companion_internal import companion_internal_bp
+from src.api.app_release import app_release_bp
 from src.api.webhooks import webhooks_bp
 
 # Database initialization (extracted to src/init_db.py)
@@ -1130,6 +1131,7 @@ app.register_blueprint(meetings_bp)
 app.register_blueprint(assistant_bp)
 app.register_blueprint(companion_bp)
 app.register_blueprint(companion_internal_bp)
+app.register_blueprint(app_release_bp)
 app.register_blueprint(tags_bp)
 app.register_blueprint(folders_bp)
 app.register_blueprint(groups_bp)

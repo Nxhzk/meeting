@@ -178,7 +178,7 @@ def _models_json(settings):
         'name': settings.model,
         'reasoning': settings.thinking != 'off',
         'thinkingLevelMap': {'minimal': None, 'low': None, 'medium': None, 'high': 'high', 'xhigh': 'max'},
-        'input': ['text'],
+        'input': ['text', 'image'],   # 网关上的模型都能看图（小助理读图片附件用）
         'contextWindow': settings.context_window,
         'maxTokens': settings.max_tokens,
         'cost': {'input': 0, 'output': 0, 'cacheRead': 0, 'cacheWrite': 0},

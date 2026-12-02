@@ -389,3 +389,35 @@ def web_search():
         return jsonify(searcher.search(_uid(), query, now_text=now_text))
     except searcher.WebSearchError as error:
         return _error(str(error), 400)
+
+
+# ---------------------------------------------------------------- 小助理工作区：解析文档、交出成果文件
+
+@companion_internal_bp.post('/parse')
+def parse_document():
+    """用 MinerU 把工作区里的文档解析成 Markdown，结果放在工作区 parsed/<文件名>/full.md。"""
+    from src.services.companion import mineru, workspace
+    rel = str(_body().get('path') or '')
+    source = workspace.resolve(_uid(), rel)
+    if source is None or not source.is_file():
+        return _error(f'工作区里没有这个文件：{rel}')
+    target = workspace.path(_uid()) / 'parsed' / workspace.clean_name(source.name)
+    try:
+        info = mineru.parse(source, target)
+    except mineru.ParseError as error:
+        return _error(str(error), 422)
+    markdown = target / 'full.md'
+    text = markdown.read_text(encoding='utf-8', errors='replace')
+    images = sorted(p.name for p in (target / 'images').glob('*')) if (target / 'images').is_dir() else []
+    return jsonify({**info, 'markdown': workspace.relative(_uid(), markdown.resolve()), 'chars': len(text),
+                    'images': len(images), 'preview': text[:1500]})
+
+
+@companion_internal_bp.post('/files')
+def share_file():
+    """确认工作区里的一个文件可以作为成果文件交给用户（真正附到回复上由运行记录完成）。"""
+    from src.services.companion import workspace
+    try:
+        return jsonify(workspace.describe(_uid(), str(_body().get('path') or '')))
+    except workspace.WorkspaceError as error:
+        return _error(str(error))

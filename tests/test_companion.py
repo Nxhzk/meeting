@@ -354,6 +354,7 @@ class LiveStateTest(unittest.TestCase):
         from src.services.companion.runner import _segment
         run.segments, run.current, run.thinking_chars, run.error, run.user_messages = [], _segment(), 0, None, 0
         run._thinking_since, run._thought_buffer, run._thought_pushed_at, run._work_since = None, '', 0.0, None
+        run._tool_args = {}
         return run
 
     def feed(self, run, *events):
@@ -561,3 +562,136 @@ class InputHardeningTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class AttachmentsTest(unittest.TestCase):
+    """附件和小助理工作区：上传、随消息发给小助理、下载、成果文件、清空；只能碰自己的工作区。"""
+
+    @classmethod
+    def setUpClass(cls):
+        from _app import app, bcrypt
+        from src.database import db
+        from src.models import User
+        cls.app = app
+        with app.app_context():
+            users = [User(username=f'attach{i}', email=f'attach{i}@example.com', email_verified=True,
+                          password=bcrypt.generate_password_hash(PASSWORD).decode()) for i in range(2)]
+            db.session.add_all(users)
+            db.session.commit()
+            cls.owner_id, cls.other_id = users[0].id, users[1].id
+
+    def setUp(self):
+        from unittest import mock
+        from src.services.companion import service
+        self.started = []
+        patcher = mock.patch.object(service, '_start_chat', side_effect=lambda uid, prompt, slot=None: self.started.append(prompt))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def login(self, client, n=0):
+        token = re.search(r'"csrfToken": ?"([^"]+)"', client.get('/login').get_data(as_text=True)).group(1)
+        response = client.post('/login', data={'email': f'attach{n}@example.com', 'password': PASSWORD, 'csrf_token': token})
+        self.assertIn(response.status_code, (302, 303))
+        client.environ_base['HTTP_X_CSRFTOKEN'] = token
+        return client
+
+    def upload(self, client, name, data):
+        import io
+        return client.post('/api/assistant/attachments', data={'file': (io.BytesIO(data), name)},
+                           content_type='multipart/form-data')
+
+    def test_attachment_reaches_the_companion_as_a_workspace_path_and_can_be_downloaded(self):
+        page = self.login(self.app.test_client())
+        response = self.upload(page, '../../回款 表.xlsx', b'PK\x03\x04 fake')
+        self.assertEqual(response.status_code, 201)
+        item = response.get_json()['attachment']
+        self.assertEqual(item['name'], '回款 表.xlsx')               # 路径部分被去掉
+        self.assertTrue(item['path'].startswith('attachments/'))
+        sent = page.post('/api/assistant/messages', json={'text': '', 'attachments': [item['id']]})
+        self.assertEqual(sent.status_code, 201)
+        self.assertEqual(sent.get_json()['message']['meta']['attachments'][0]['id'], item['id'])
+        self.assertIn(item['path'], self.started[-1])                # 小助理拿到工作区里的路径
+        self.assertIn('Excel', self.started[-1])
+        download = page.get('/api/assistant/files?path=' + item['path'])
+        self.assertEqual(download.status_code, 200)
+        self.assertEqual(download.data, b'PK\x03\x04 fake')
+        self.assertIn('attachment', download.headers['Content-Disposition'])
+
+    def test_limits_and_unknown_attachments(self):
+        from src.services.companion import workspace
+        page = self.login(self.app.test_client())
+        self.assertEqual(self.upload(page, 'empty.txt', b'').status_code, 400)
+        self.assertEqual(page.post('/api/assistant/messages', json={'text': '看看', 'attachments': ['0123456789ab']}).status_code, 400)
+        ids = [self.upload(page, f'{i}.txt', b'x').get_json()['attachment']['id'] for i in range(workspace.MAX_FILES_PER_MESSAGE + 1)]
+        self.assertEqual(page.post('/api/assistant/messages', json={'text': '看看', 'attachments': ids}).status_code, 400)
+        with self.app.app_context():
+            from unittest import mock
+            with mock.patch.object(workspace, 'MAX_FILE_BYTES', 10):
+                self.assertEqual(self.upload(page, 'big.txt', b'x' * 11).status_code, 400)
+
+    def test_nobody_reaches_outside_their_own_workspace(self):
+        from src.services.companion import tokens, workspace
+        mine = self.login(self.app.test_client())
+        item = self.upload(mine, 'secret.txt', b'mine').get_json()['attachment']
+        theirs = self.login(self.app.test_client(), 1)
+        for path in [item['path'], f'../{self.owner_id}/{item["path"]}', str(workspace.path(self.owner_id) / item['path']), '/etc/passwd']:
+            self.assertEqual(theirs.get('/api/assistant/files', query_string={'path': path}).status_code, 404, path)
+        # 小助理也只能交出自己工作区里的文件
+        client = self.app.test_client()
+        headers = {'X-Assistant-Token': tokens.issue(self.other_id)}
+        self.assertEqual(client.post('/internal/assistant/files', json={'path': f'../{self.owner_id}/{item["path"]}'}, headers=headers).status_code, 400)
+        self.assertEqual(client.post('/internal/assistant/parse', json={'path': '/etc/passwd'}, headers=headers).status_code, 400)
+
+    def test_parse_document_writes_markdown_into_the_workspace(self):
+        from unittest import mock
+        from src.services.companion import mineru, tokens
+        page = self.login(self.app.test_client())
+        item = self.upload(page, '合同.pdf', b'%PDF-1.4 fake').get_json()['attachment']
+
+        def fake_parse(source, target):
+            target.mkdir(parents=True, exist_ok=True)
+            (target / 'full.md').write_text('# 合同\n\n总价 300 万。', encoding='utf-8')
+            return {'engine': 'MinerU 精准解析'}
+
+        headers = {'X-Assistant-Token': tokens.issue(self.owner_id)}
+        with mock.patch.object(mineru, 'parse', side_effect=fake_parse):
+            response = self.app.test_client().post('/internal/assistant/parse', json={'path': item['path']}, headers=headers)
+        self.assertEqual(response.status_code, 200)
+        data = response.get_json()
+        self.assertEqual(data['markdown'], 'parsed/合同.pdf/full.md')
+        self.assertIn('300 万', data['preview'])
+        with mock.patch.object(mineru, 'parse', side_effect=mineru.ParseError('额度用完')):
+            failed = self.app.test_client().post('/internal/assistant/parse', json={'path': item['path']}, headers=headers)
+        self.assertEqual(failed.status_code, 422)
+        self.assertIn('额度用完', failed.get_json()['error'])
+
+    def test_files_handed_over_in_a_reply_are_saved_with_it_and_clearing_removes_everything(self):
+        from src.database import db
+        from src.services.companion import service, workspace
+        from src.services.companion.runner import _segment
+        with self.app.app_context():
+            folder = workspace.path(self.owner_id)
+            (folder / 'outputs' / '汇总.csv').write_text('客户,金额\n甲,1\n', encoding='utf-8')
+            run = type('Run', (), {'id': 'r9', 'user_id': self.owner_id})()
+            segment = dict(_segment(), text='汇总做好了。', files=['outputs/汇总.csv', 'outputs/没有这个.csv'])
+            saved = service._segment_messages(run, [segment])
+            db.session.commit()
+            self.assertEqual([f['name'] for f in saved[0].meta['files']], ['汇总.csv'])
+            service.clear(self.owner_id)
+            self.assertFalse(folder.exists())
+
+    def test_files_can_be_viewed_online_but_only_your_own(self):
+        page = self.login(self.app.test_client())
+        csv_item = self.upload(page, '回款.csv', '客户,金额\n甲,<b>1</b>\n'.encode()).get_json()['attachment']
+        text_item = self.upload(page, '说明.txt', '第一行\n第二行'.encode()).get_json()['attachment']
+        old_item = self.upload(page, '旧格式.doc', b'\xd0\xcf\x11\xe0 fake').get_json()['attachment']
+        sheet = page.get('/api/assistant/preview', query_string={'path': csv_item['path']}).get_json()['preview']
+        self.assertEqual(sheet['kind'], 'sheets')
+        self.assertIn('&lt;b&gt;1&lt;/b&gt;', sheet['sheets'][0]['html'])      # 表格内容转义过
+        text = page.get('/api/assistant/preview', query_string={'path': text_item['path']}).get_json()['preview']
+        self.assertEqual((text['kind'], text['text']), ('text', '第一行\n第二行'))
+        self.assertEqual(page.get('/api/assistant/preview', query_string={'path': old_item['path']}).get_json()['preview']['kind'], 'none')
+        theirs = self.login(self.app.test_client(), 1)
+        for path in [csv_item['path'], f'../{self.owner_id}/{csv_item["path"]}']:
+            self.assertEqual(theirs.get('/api/assistant/preview', query_string={'path': path}).status_code, 422)
+        self.assertEqual(theirs.get('/api/assistant/preview/page', query_string={'path': csv_item['path'], 'n': 1}).status_code, 404)
