@@ -43,6 +43,7 @@ import bleach
 from src.utils.mime import SPEAKR_MEDIA_TYPES
 for _media_type, _media_ext in SPEAKR_MEDIA_TYPES:
     mimetypes.add_type(_media_type, _media_ext)
+mimetypes.add_type('text/javascript', '.mjs')   # pdf.js 的后台线程是 .mjs，类型不对浏览器会拒绝加载
 from flask_login import LoginManager, UserMixin, login_user, logout_user, login_required, current_user
 from flask_bcrypt import Bcrypt
 from flask_wtf import FlaskForm

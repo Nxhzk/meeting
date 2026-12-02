@@ -679,19 +679,3 @@ class AttachmentsTest(unittest.TestCase):
             self.assertEqual([f['name'] for f in saved[0].meta['files']], ['汇总.csv'])
             service.clear(self.owner_id)
             self.assertFalse(folder.exists())
-
-    def test_files_can_be_viewed_online_but_only_your_own(self):
-        page = self.login(self.app.test_client())
-        csv_item = self.upload(page, '回款.csv', '客户,金额\n甲,<b>1</b>\n'.encode()).get_json()['attachment']
-        text_item = self.upload(page, '说明.txt', '第一行\n第二行'.encode()).get_json()['attachment']
-        old_item = self.upload(page, '旧格式.doc', b'\xd0\xcf\x11\xe0 fake').get_json()['attachment']
-        sheet = page.get('/api/assistant/preview', query_string={'path': csv_item['path']}).get_json()['preview']
-        self.assertEqual(sheet['kind'], 'sheets')
-        self.assertIn('&lt;b&gt;1&lt;/b&gt;', sheet['sheets'][0]['html'])      # 表格内容转义过
-        text = page.get('/api/assistant/preview', query_string={'path': text_item['path']}).get_json()['preview']
-        self.assertEqual((text['kind'], text['text']), ('text', '第一行\n第二行'))
-        self.assertEqual(page.get('/api/assistant/preview', query_string={'path': old_item['path']}).get_json()['preview']['kind'], 'none')
-        theirs = self.login(self.app.test_client(), 1)
-        for path in [csv_item['path'], f'../{self.owner_id}/{csv_item["path"]}']:
-            self.assertEqual(theirs.get('/api/assistant/preview', query_string={'path': path}).status_code, 422)
-        self.assertEqual(theirs.get('/api/assistant/preview/page', query_string={'path': csv_item['path'], 'n': 1}).status_code, 404)

@@ -122,30 +122,6 @@ def download_file():
     return response
 
 
-@companion_bp.get('/preview')
-@login_required
-def preview_file():
-    """在线查看工作区里的文件：PDF 渲染成图片、Word 转网页、表格转表格、PPT 列文字。"""
-    from src.services.companion import preview
-    try:
-        return _json({'preview': preview.build(current_user.id, request.args.get('path'))})
-    except preview.PreviewError as error:
-        return _json({'error': str(error)}, 422)
-
-
-@companion_bp.get('/preview/page')
-@login_required
-def preview_page():
-    from flask import send_file
-    from src.services.companion import preview
-    page = preview.page_path(current_user.id, request.args.get('path'), request.args.get('n', type=int) or 0)
-    if page is None:
-        return _json({'error': '这一页还没准备好。'}, 404)
-    response = send_file(page, mimetype='image/png', max_age=0)
-    response.headers['Cache-Control'] = 'private, max-age=3600'
-    return response
-
-
 @companion_bp.post('/transcribe')
 @login_required
 def transcribe():
