@@ -1,5 +1,5 @@
 #!/bin/bash
-# 服务器端安装（OpenCloudOS 9，root 执行）：系统库、运行用户、代码、虚拟环境、依赖、systemd 单元。
+# 服务器端安装（原 OpenCloudOS 9 服务器用；现在的 Ubuntu 24.04 服务器见 README「迁移到 Ubuntu-NwoJ」），root 执行：系统库、运行用户、代码、虚拟环境、依赖、systemd 单元。
 # 用法：bash install.sh <jst-meeting.tar.gz>
 # 可重复执行：已有的 /etc/jst-meeting/meeting.env 和 /var/lib/jst-meeting 不会被改动。
 set -euo pipefail
