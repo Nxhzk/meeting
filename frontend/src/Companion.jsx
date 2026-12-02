@@ -355,14 +355,53 @@ function FileOpener({ file, className, mine, children }) {
 }
 
 // 文档内容放进禁用脚本的 iframe：Word 转出来的网页来自用户文件，不能让它在我们的页面里执行任何东西
-const FRAME_STYLE = `<meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'">
+const FRAME_BASE = `<meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'">
 <meta name="viewport" content="width=device-width, initial-scale=1"><style>
-body{margin:0;padding:16px;font:15px/1.65 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;color:#1c1c1e;background:#fff;word-break:break-word}
-img{max-width:100%;height:auto}h1,h2,h3{line-height:1.3}
-table{border-collapse:collapse;font-size:13.5px;margin:8px 0}td,th{border:1px solid #d1d1d6;padding:5px 8px;white-space:nowrap;vertical-align:top}
-tr:first-child td{background:#f2f2f7;font-weight:600}td p{margin:0}
-@media (prefers-color-scheme: dark){body{background:#1c1c1e;color:#f2f2f7}td,th{border-color:#3a3a3c}tr:first-child td{background:#2c2c2e}}
+:root{color-scheme:light dark;--fg:#1c1c1e;--fg2:#6e6e73;--line:#e5e5ea;--head:#f2f2f7;--paper:#fff;--bg:#f2f2f7;--stripe:#fafafc;--tint:#0a84ff}
+@media (prefers-color-scheme: dark){:root{--fg:#f2f2f7;--fg2:#a1a1a6;--line:#38383a;--head:#2c2c2e;--paper:#1c1c1e;--bg:#000;--stripe:#232325}}
+html,body{margin:0;background:var(--bg);color:var(--fg);font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;-webkit-text-size-adjust:100%}
 </style>`;
+
+// Word：一张「纸」，标题、段落、列表、表格按阅读习惯排版
+const DOC_STYLE = `<style>
+.paper{box-sizing:border-box;max-width:760px;margin:12px auto 28px;padding:22px 20px 28px;background:var(--paper);border-radius:14px;box-shadow:0 1px 3px rgba(0,0,0,.08);font-size:16px;line-height:1.75;word-break:break-word}
+.paper>:first-child{margin-top:0}
+h1,h2,h3,h4{line-height:1.4;margin:1.3em 0 .5em;font-weight:700}
+h1{font-size:19px}h2{font-size:17px}h3,h4{font-size:16px}
+h1.doc-title{font-size:22px;text-align:center;margin:.2em 0 .8em}
+p.doc-subtitle{text-align:center;color:var(--fg2);margin-top:-.4em}
+p{margin:.55em 0}ul,ol{padding-left:1.4em;margin:.5em 0}li{margin:.25em 0}
+img{max-width:100%;height:auto;border-radius:6px}
+.tw{overflow-x:auto;margin:.8em -4px}
+table{border-collapse:collapse;min-width:100%;font-size:14px;line-height:1.5}
+td,th{border:1px solid var(--line);padding:7px 10px;vertical-align:top;text-align:left}
+tr:first-child td{background:var(--head);font-weight:600}
+td p{margin:0}
+a{color:var(--tint)}
+</style>`;
+
+// 表格：表头和行号固定，数字靠右、等宽，隔行浅色
+const SHEET_STYLE = `<style>
+body{background:var(--paper)}
+table{border-collapse:separate;border-spacing:0;font-size:14px;line-height:1.4}
+th,td{padding:8px 12px;white-space:nowrap;border-right:1px solid var(--line);border-bottom:1px solid var(--line);text-align:left;max-width:280px;overflow:hidden;text-overflow:ellipsis}
+thead th{position:sticky;top:0;z-index:2;background:var(--head);font-weight:600;border-bottom:1.5px solid var(--line)}
+th.rn{position:sticky;left:0;z-index:1;background:var(--head);color:var(--fg2);font-weight:400;font-size:12px;text-align:center;box-sizing:border-box;width:38px;min-width:38px;max-width:38px;padding:8px 4px}
+thead th.rn{z-index:4}
+tr>:nth-child(2){position:sticky;left:38px;z-index:1;background:var(--paper);box-shadow:1px 0 0 var(--line)}
+thead tr>:nth-child(2){z-index:4;background:var(--head)}
+tbody tr:nth-child(even)>:nth-child(2){background:var(--stripe)}
+tbody tr:nth-child(even) td{background:var(--stripe)}
+td.n{text-align:right;font-variant-numeric:tabular-nums}
+.empty{padding:40px;text-align:center;color:var(--fg2)}
+</style>`;
+
+function FrameDoc({ html, kind, title }) {
+    const content = kind === 'sheet'
+        ? FRAME_BASE + SHEET_STYLE + html
+        : FRAME_BASE + DOC_STYLE + `<div class="paper">${html.replace(/<table/g, '<div class="tw"><table').replace(/<\/table>/g, '</table></div>')}</div>`;
+    return <iframe className="preview-frame" sandbox="" title={title} srcDoc={content} />;
+}
 
 function FilePreview({ file, onClose }) {
     const [data, setData] = useState(null);
@@ -383,37 +422,56 @@ function FilePreview({ file, onClose }) {
         window.addEventListener('keydown', key);
         return () => { window.removeEventListener('keydown', key); window.__jstBack = back; };
     }, [onClose]);
+    const kind = fileKind(file.name, file.mime);
     const page = n => apiUrl(`/api/assistant/preview/page?path=${encodeURIComponent(file.path)}&n=${n}`);
+    const download = <a className="btn btn-gray btn-small preview-dl" href={fileUrl(file.path)} download={file.name}><Icon name="download" />下载</a>;
     let body;
-    if (error) body = <div className="preview-empty"><Icon name="warning" /><p>{error}</p></div>;
+    let footer = null;
+    if (error) body = <div className="preview-empty"><span className="file-icon big" data-tone={kind.tone}><Icon name={kind.icon} /></span><p>{error}</p>{download}</div>;
     else if (!data) body = <div className="preview-empty"><JstLoader size={34} /><p>正在打开…</p></div>;
     else if (data.kind === 'image') body = <div className="preview-image"><img src={fileUrl(file.path, true)} alt={file.name} /></div>;
-    else if (data.kind === 'pages') body = <div className={`preview-pages${zoom ? ' zoomed' : ''}`} onClick={() => setZoom(z => !z)}>
-        {!zoom && <p className="preview-note">点页面可以放大</p>}
-        {Array.from({ length: data.pages }, (_, i) => <img key={i} src={page(i + 1)} alt={`第 ${i + 1} 页`} loading="lazy" />)}
-        {data.total > data.pages && <p className="preview-note">只显示了前 {data.pages} 页，共 {data.total} 页，完整内容请下载。</p>}
-    </div>;
-    else if (data.kind === 'html') body = <iframe className="preview-frame" sandbox="" title={file.name} srcDoc={FRAME_STYLE + data.html} />;
+    else if (data.kind === 'pages') {
+        body = <div className={`preview-pages${zoom ? ' zoomed' : ''}`} onClick={() => setZoom(z => !z)}>
+            {Array.from({ length: data.pages }, (_, i) => <figure key={i}>
+                <img src={page(i + 1)} alt={`第 ${i + 1} 页`} loading="lazy" />
+                <figcaption>{i + 1} / {data.total}</figcaption>
+            </figure>)}
+            {data.total > data.pages && <p className="preview-note">只显示了前 {data.pages} 页，完整内容请下载。</p>}
+        </div>;
+        footer = <div className="preview-hint">{zoom ? '已放大，左右拖动查看 · 点页面复原' : `共 ${data.total} 页 · 点页面可以放大`}</div>;
+    } else if (data.kind === 'html') body = <FrameDoc html={data.html} kind="doc" title={file.name} />;
     else if (data.kind === 'sheets') {
         const current = data.sheets[Math.min(sheet, data.sheets.length - 1)];
-        body = <div className="preview-sheets">
+        body = <FrameDoc key={sheet} html={current?.html || ''} kind="sheet" title={current?.name} />;
+        footer = <div className="preview-sheetbar">
             {data.sheets.length > 1 && <div className="preview-tabs">{data.sheets.map((item, i) =>
                 <button key={i} type="button" data-active={i === sheet} onClick={() => setSheet(i)}>{item.name}</button>)}</div>}
-            <iframe className="preview-frame" sandbox="" title={current?.name} srcDoc={FRAME_STYLE + (current?.html || '')} />
-            {current?.more && <p className="preview-note">只显示了前 500 行，完整内容请下载。</p>}
+            <span className="preview-count">{current?.more ? `只显示前 ${current.rows} 行，完整内容请下载` : `${Math.max(0, (current?.rows || 1) - 1)} 行 · ${current?.cols || 0} 列`}</span>
         </div>;
     } else if (data.kind === 'slides') body = <div className="preview-slides">
-        {data.slides.map((lines, i) => <section key={i}><span>第 {i + 1} 页</span>{lines.length ? lines.map((line, j) => <p key={j}>{line}</p>) : <p className="muted">（这一页没有文字）</p>}</section>)}
+        {data.slides.map((slide, i) => {
+            const title = typeof slide === 'string' ? '' : slide.title;
+            const lines = Array.isArray(slide) ? slide : slide.lines;
+            return <section key={i}>
+                <span className="slide-no">{i + 1}</span>
+                {title && <h3>{title}</h3>}
+                {lines.length ? <ul>{lines.map((line, j) => <li key={j}>{line}</li>)}</ul> : !title && <p className="muted">这一页没有文字</p>}
+            </section>;
+        })}
+        <p className="preview-note">PPT 只显示文字，图片和版式请下载后查看。</p>
     </div>;
     else if (data.kind === 'text') body = <pre className="preview-text">{data.text}{data.more ? '\n\n…（后面还有，完整内容请下载）' : ''}</pre>;
-    else body = <div className="preview-empty"><Icon name="doc" /><p>这种文件还不能在线查看，请下载后用手机上的 App 打开。</p></div>;
+    else body = <div className="preview-empty"><span className="file-icon big" data-tone={kind.tone}><Icon name={kind.icon} /></span>
+        <p>这种文件还不能在线查看，<br />下载后用手机上的 App 打开。</p>{download}</div>;
     return <motion.div className="preview" initial={{ opacity: 0, y: 24 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: 24 }} transition={softSpring}>
         <header className="preview-head glass glass-strong">
             <NavButton icon="back" label="返回" onClick={onClose} />
-            <div className="preview-title"><strong>{file.name}</strong><small>{fileKind(file.name, file.mime).label} · {sizeText(file.size || 0)}</small></div>
-            <a className="preview-download" href={fileUrl(file.path)} download={file.name} aria-label="下载"><Icon name="download" /></a>
+            <span className="file-icon small" data-tone={kind.tone}><Icon name={kind.icon} /></span>
+            <div className="preview-title"><strong>{file.name}</strong><small>{kind.label} · {sizeText(file.size || 0)}</small></div>
+            {download}
         </header>
-        <div className="preview-body">{body}</div>
+        <div className="preview-body" data-kind={data?.kind || 'loading'}>{body}</div>
+        {footer}
     </motion.div>;
 }
 

@@ -25,6 +25,7 @@ TEXT_EXT = {'.txt', '.md', '.json', '.log', '.xml', '.yaml', '.yml', '.py', '.js
 CONVERT_EXT = {'.pdf', '.docx', '.xlsx', '.xlsm', '.csv', '.pptx'}
 IMAGE_EXT = {'.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp'}
 MAX_TEXT = 200_000
+RENDER_VERSION = 2          # 转换结果的格式变了就加一，旧缓存自动作废
 MAX_PAGES = 200
 TIMEOUT = 90
 MEMORY = 1024 * 1024 * 1024
@@ -42,13 +43,29 @@ import html, json, os, sys
 src, out, max_pages = sys.argv[1], sys.argv[2], int(sys.argv[3])
 ext = os.path.splitext(src)[1].lower()
 MAX_ROWS, MAX_COLS = 500, 50
-def esc(v):
-    if v is None: return ''
-    if isinstance(v, float) and v.is_integer(): v = int(v)
-    return html.escape(str(v))
+import datetime
+def num(v):
+    if isinstance(v, bool): return None
+    if isinstance(v, (int, float)): return v
+    if isinstance(v, str):
+        t = v.strip().replace(',', '').rstrip('%')
+        try: return float(t) if t and t.lstrip('-').replace('.', '', 1).isdigit() else None
+        except ValueError: return None
+    return None
+def cell(v):
+    if v is None: return '<td></td>'
+    if isinstance(v, datetime.datetime): v = v.strftime('%Y-%m-%d %H:%M') if (v.hour or v.minute) else v.strftime('%Y-%m-%d')
+    elif isinstance(v, datetime.date): v = v.strftime('%Y-%m-%d')
+    elif isinstance(v, float): v = int(v) if v.is_integer() else round(v, 6)
+    n = num(v)
+    return f'<td class="n">{html.escape(str(v))}</td>' if n is not None else f'<td>{html.escape(str(v))}</td>'
 def table(rows):
-    body = ''.join('<tr>' + ''.join(f'<td>{esc(c)}</td>' for c in r[:MAX_COLS]) + '</tr>' for r in rows)
-    return f'<table>{body}</table>'
+    if not rows: return '<p class="empty">这张表是空的</p>'
+    width = min(max(len(r) for r in rows), MAX_COLS)
+    rows = [list(r[:width]) + [None] * (width - len(r[:width])) for r in rows]
+    head = '<thead><tr><th class="rn"></th>' + ''.join(f'<th>{html.escape(str(c)) if c is not None else ""}</th>' for c in rows[0]) + '</tr></thead>'
+    body = ''.join(f'<tr><th class="rn">{i + 2}</th>' + ''.join(cell(c) for c in r) + '</tr>' for i, r in enumerate(rows[1:]))
+    return f'<table>{head}<tbody>{body}</tbody></table>'
 meta = {}
 if ext == '.pdf':
     import pymupdf
@@ -62,7 +79,7 @@ if ext == '.pdf':
 elif ext == '.docx':
     import mammoth
     with open(src, 'rb') as f:
-        result = mammoth.convert_to_html(f)
+        result = mammoth.convert_to_html(f, style_map="p[style-name='Title'] => h1.doc-title:fresh\np[style-name='Subtitle'] => p.doc-subtitle:fresh\np[style-name='标题'] => h1.doc-title:fresh")
     open(os.path.join(out, 'content.html'), 'w', encoding='utf-8').write(result.value)
     meta = {'kind': 'html'}
 elif ext in ('.xlsx', '.xlsm'):
@@ -75,7 +92,7 @@ elif ext in ('.xlsx', '.xlsm'):
             if i >= MAX_ROWS: more = True; break
             rows.append(list(r))
         while rows and all(c is None for c in rows[-1]): rows.pop()
-        sheets.append({'name': ws.title, 'html': table(rows), 'more': more})
+        sheets.append({'name': ws.title, 'html': table(rows), 'more': more, 'rows': len(rows), 'cols': max((len(r) for r in rows), default=0)})
     meta = {'kind': 'sheets', 'sheets': sheets}
 elif ext == '.csv':
     import csv
@@ -87,20 +104,24 @@ elif ext == '.csv':
     for i, r in enumerate(csv.reader(text.splitlines())):
         if i >= MAX_ROWS: break
         rows.append(r)
-    meta = {'kind': 'sheets', 'sheets': [{'name': os.path.basename(src), 'html': table(rows), 'more': i >= MAX_ROWS if rows else False}]}
+    meta = {'kind': 'sheets', 'sheets': [{'name': os.path.basename(src), 'html': table(rows), 'more': i >= MAX_ROWS if rows else False,
+            'rows': len(rows), 'cols': max((len(r) for r in rows), default=0)}]}
 elif ext == '.pptx':
     import pptx
     deck = pptx.Presentation(src)
     slides = []
     for i, slide in enumerate(deck.slides):
         if i >= max_pages: break
-        lines = []
+        title, lines = '', []
+        if slide.shapes.title is not None and slide.shapes.title.has_text_frame:
+            title = slide.shapes.title.text_frame.text.strip()
         for shape in slide.shapes:
+            if shape == slide.shapes.title: continue
             if shape.has_text_frame:
                 lines += [p.text for p in shape.text_frame.paragraphs if p.text.strip()]
             if getattr(shape, 'has_table', False) and shape.has_table:
                 lines += [' | '.join(c.text for c in row.cells) for row in shape.table.rows]
-        slides.append(lines)
+        slides.append({'title': title, 'lines': lines})
     meta = {'kind': 'slides', 'slides': slides}
 json.dump(meta, open(os.path.join(out, 'meta.json'), 'w', encoding='utf-8'), ensure_ascii=False)
 '''
@@ -118,7 +139,7 @@ def _limits():
 
 def _cache_dir(user_id, real):
     stat = real.stat()
-    key = hashlib.sha1(f'{workspace.relative(user_id, real)}|{stat.st_size}|{stat.st_mtime_ns}'.encode()).hexdigest()[:16]
+    key = hashlib.sha1(f'{RENDER_VERSION}|{workspace.relative(user_id, real)}|{stat.st_size}|{stat.st_mtime_ns}'.encode()).hexdigest()[:16]
     return workspace.path(user_id) / '.preview' / key
 
 
