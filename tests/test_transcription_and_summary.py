@@ -28,12 +28,15 @@ class AliyunConnectorTest(unittest.TestCase):
     def connector(self, **extra):
         return aliyun_asr.AliyunASRConnector({**self.CONFIG, **extra})
 
-    def run_with_aliyun(self, connector, request, handler, staged=True):
+    def run_with_aliyun(self, connector, request, handler, staged=True, s3_fails=False):
         """transcribe() with every DashScope call answered by handler(method, url, body)."""
         calls = []
 
         def transport(http_request):
-            body = json.loads(http_request.content) if http_request.content else None
+            try:
+                body = json.loads(http_request.content) if http_request.content else None
+            except ValueError:
+                body = None   # 上传到临时存储的是 multipart 表单
             calls.append((http_request.method, str(http_request.url), body, dict(http_request.headers)))
             return handler(http_request.method, str(http_request.url), body)
 
@@ -41,6 +44,8 @@ class AliyunConnectorTest(unittest.TestCase):
         s3 = MagicMock()
         s3.build_locator.return_value = 's3://bucket/aliyun-asr/x.mp3'
         s3.presign_get_url.return_value = 'https://bucket.example/aliyun-asr/x.mp3?sig=1'
+        if s3_fails:
+            s3.upload_local_file.side_effect = RuntimeError('UnavailableForLegalReasons: account is arrears')
         storage = MagicMock(s3=s3 if staged else None)
         with patch.object(aliyun_asr.httpx, 'Client',
                           lambda **kwargs: real_client(transport=httpx.MockTransport(transport), **kwargs)), \
@@ -147,11 +152,103 @@ class AliyunConnectorTest(unittest.TestCase):
         self.assertNotIn('secret details', str(caught.exception))
         self.assertIsNone(saved[-1])  # a definite rejection leaves no saved task
 
-    def test_audio_needs_object_storage(self):
-        request = TranscriptionRequest(audio_file=io.BytesIO(b'0'), filename='long.mp3')
-        with self.assertRaisesRegex(ConfigurationError, 'S3 storage'):
-            self.run_with_aliyun(self.connector(), request,
-                                 lambda *args: self.fail('must not call DashScope'), staged=False)
+    POLICY = {'data': {'upload_dir': 'dashscope-instant/abc/2026-12-03/u1', 'upload_host': 'https://upload.example',
+                       'oss_access_key_id': 'k', 'signature': 's', 'policy': 'p', 'x_oss_object_acl': 'private',
+                       'x_oss_forbid_overwrite': 'true'}}
+
+    def temporary_storage_handler(self, uploads):
+        def handler(method, url, body):
+            if '/uploads?' in url:
+                self.assertIn('model=fun-asr', url)
+                return httpx.Response(200, json=self.POLICY)
+            if url == 'https://upload.example':
+                uploads.append(url)
+                return httpx.Response(200)
+            if url.endswith('/services/audio/asr/transcription'):
+                return httpx.Response(200, json={'output': {'task_id': 'task-9'}})
+            if url.endswith('/tasks/task-9'):
+                return httpx.Response(200, json={'output': {'task_status': 'SUCCEEDED', 'results': [
+                    {'subtask_status': 'SUCCEEDED', 'transcription_url': self.RESULT_URL}]}})
+            return httpx.Response(200, json={'transcripts': [{'sentences': [
+                {'begin_time': 0, 'end_time': 500, 'text': '欠费也能转', 'speaker_id': 0}]}]})
+        return handler
+
+    def assert_submitted_from_temporary_storage(self, calls, uploads):
+        self.assertEqual(uploads, ['https://upload.example'])
+        submit = next(call for call in calls if call[1].endswith('/services/audio/asr/transcription'))
+        url = submit[2]['input']['file_urls'][0]
+        self.assertTrue(url.startswith('oss://dashscope-instant/abc/2026-12-03/u1/'), url)
+        self.assertEqual(submit[3]['x-dashscope-ossresourceresolve'], 'enable')
+
+    def test_without_object_storage_audio_goes_to_model_studio_temporary_storage(self):
+        uploads = []
+        request = TranscriptionRequest(audio_file=io.BytesIO(b'0' * 10), filename='long.m4a')
+        response, calls, s3 = self.run_with_aliyun(self.connector(), request,
+                                                   self.temporary_storage_handler(uploads), staged=False)
+        self.assert_submitted_from_temporary_storage(calls, uploads)
+        self.assertEqual(response.segments[0].text, '欠费也能转')
+
+    def test_when_cos_refuses_the_upload_temporary_storage_is_used(self):
+        uploads, saved = [], []
+        request = TranscriptionRequest(audio_file=io.BytesIO(b'0' * 10), filename='long.m4a',
+                                       save_provider_task=saved.append)
+        response, calls, s3 = self.run_with_aliyun(self.connector(), request,
+                                                   self.temporary_storage_handler(uploads), s3_fails=True)
+        self.assert_submitted_from_temporary_storage(calls, uploads)
+        s3.delete.assert_called_once()          # 失败的 COS 对象照旧清理
+        self.assertIsNone(saved[-1]['staging_locator'])   # 临时存储不用我们删
+        self.assertEqual(response.segments[0].text, '欠费也能转')
+
+    def test_when_no_staging_works_the_job_is_deferred_not_failed(self):
+        def handler(method, url, body):
+            if '/uploads?' in url:
+                return httpx.Response(400, json={'code': 'Arrearage'})
+            self.fail('must not submit audio that was not staged')
+        request = TranscriptionRequest(audio_file=io.BytesIO(b'0' * 10), filename='long.m4a')
+        with self.assertRaises(aliyun_asr.StagingUnavailable) as caught:
+            self.run_with_aliyun(self.connector(), request, handler, s3_fails=True)
+        self.assertTrue(caught.exception.defer)
+        self.assertFalse(getattr(caught.exception, 'permanent', False))
+
+
+class DeferredJobTest(unittest.TestCase):
+    """暂存不可用的任务：放回队列、不扣重试次数、到点才领；等太久才按失败处理。"""
+
+    def test_deferred_job_waits_and_comes_back(self):
+        from datetime import datetime, timedelta
+        from _app import app
+        from src.database import db
+        from src.models import ProcessingJob, Recording, User
+        from src.services import job_queue as jq
+
+        with app.app_context():
+            self.addCleanup(db.engine.dispose)
+            user = User(username='defertest', email='defer@example.com', email_verified=True, password='x')
+            db.session.add(user)
+            db.session.flush()
+            recording = Recording(user_id=user.id, status='PROCESSING', title='t')
+            db.session.add(recording)
+            db.session.flush()
+            job = ProcessingJob(user_id=user.id, recording_id=recording.id, job_type='transcribe',
+                                status='processing', started_at=datetime.utcnow())
+            db.session.add(job)
+            db.session.commit()
+            error = aliyun_asr.StagingUnavailable('暂存不可用')
+
+            self.assertTrue(jq.job_queue._defer(job.id, recording.id, error))
+            db.session.refresh(job)
+            db.session.refresh(recording)
+            self.assertEqual((job.status, job.retry_count, recording.status), ('queued', 0, 'QUEUED'))
+            self.assertGreater(job.not_before, datetime.utcnow())
+            self.assertNotIn(job.id, [j.id for j in jq.job_queue.turn_order(['transcribe'])])
+
+            job.not_before = datetime.utcnow() - timedelta(seconds=1)
+            db.session.commit()
+            self.assertIn(job.id, [j.id for j in jq.job_queue.turn_order(['transcribe'])])
+
+            job.created_at = datetime.utcnow() - timedelta(hours=jq.DEFER_MAX_HOURS + 1)
+            db.session.commit()
+            self.assertFalse(jq.job_queue._defer(job.id, recording.id, error))   # 等太久：交给普通失败处理
 
 
 class SummaryRequestTest(unittest.TestCase):

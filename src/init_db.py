@@ -496,7 +496,8 @@ def _run_migrations(app, engine):
         # puts back (the processing queue redesign).
         for column, column_type in (('progress_kind', 'VARCHAR(20)'), ('stage', 'VARCHAR(30)'),
                                     ('stage_detail', 'VARCHAR(30)'),
-                                    ('cancel_requested_at', 'DATETIME'), ('restore_state', 'TEXT')):
+                                    ('cancel_requested_at', 'DATETIME'), ('restore_state', 'TEXT'),
+                                    ('not_before', 'DATETIME')):
             add_column('processing_job', column, column_type)
 
         add_column('tag', 'group_id', 'INTEGER')

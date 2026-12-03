@@ -35,6 +35,15 @@ class AliyunSetupPending(TranscriptionError):
     permanent = True
 
 
+class StagingUnavailable(TranscriptionError):
+    """录音放不到任何暂存处（COS 和百炼临时存储都不行，比如两边都欠费）。
+
+    录音本来就在服务器硬盘上，什么都没丢：任务队列见到 defer 不算失败、不扣重试次数，
+    隔一段时间（JOB_DEFER_SECONDS）再排上，暂存恢复后自动接着转写。
+    """
+    defer = True
+
+
 class AliyunASRConnector(BaseTranscriptionConnector):
     PROVIDER_NAME = 'aliyun_asr'
     SUPPORTS_TASK_RESUME = True
@@ -84,20 +93,54 @@ class AliyunASRConnector(BaseTranscriptionConnector):
             params['vocabulary_id'] = self.vocabulary_id
         return params
 
-    def _stage(self, path, request):
+    def _stage(self, path, request, model):
+        """把录音放到阿里云拿得到的地方，返回 (storage, locator, url)。
+
+        先放 COS（预签名链接）；COS 不行（没配、欠费、网络）就放百炼自己的临时存储（oss:// 地址，
+        48 小时自动清理，storage/locator 为 None）；两边都不行抛 StagingUnavailable，任务稍后自动重试。
+        """
         from src.services.storage import get_storage_service, parse_locator
         storage = get_storage_service()
-        if not storage.s3:
-            raise ConfigurationError('Aliyun ASR needs Speakr S3 storage with a publicly reachable endpoint to stage audio')
-        key = self.staging_prefix + '/' + uuid4().hex + Path(request.filename).suffix
-        locator = parse_locator(storage.s3.build_locator(key))
+        if storage.s3:
+            key = self.staging_prefix + '/' + uuid4().hex + Path(request.filename).suffix
+            locator = parse_locator(storage.s3.build_locator(key))
+            try:
+                storage.s3.upload_local_file(path, key, content_type=request.mime_type or 'application/octet-stream',
+                                             acl='private')
+                url = storage.s3.presign_get_url(locator, expires_seconds=86400)
+                return storage.s3, locator, url
+            except Exception as error:
+                self._cleanup(storage.s3, locator)
+                logger.warning('Aliyun ASR: staging on COS failed (%s); trying Model Studio temporary storage',
+                               type(error).__name__)
         try:
-            storage.s3.upload_local_file(path, key, content_type=request.mime_type or 'application/octet-stream', acl='private')
-            url = storage.s3.presign_get_url(locator, expires_seconds=86400)
-            return storage.s3, locator, url
-        except Exception:
-            self._cleanup(storage.s3, locator)
-            raise TranscriptionError('Aliyun ASR staging failed; check S3 configuration and permissions') from None
+            return None, None, self._stage_dashscope(path, request, model)
+        except Exception as error:
+            logger.warning('Aliyun ASR: staging on Model Studio temporary storage failed (%s)', type(error).__name__)
+            raise StagingUnavailable('录音暂时传不到转写服务（腾讯云 COS 和阿里云临时存储都不可用，常见原因是欠费）。'
+                                     '录音已保存在服务器上，稍后会自动重试转写。') from None
+
+    def _stage_dashscope(self, path, request, model):
+        """上传到百炼临时存储，返回 oss:// 地址（提交时要带 X-DashScope-OssResourceResolve）。"""
+        name = 'audio' + (Path(request.filename).suffix if request.filename else '')
+        with httpx.Client(timeout=httpx.Timeout(600, connect=15), follow_redirects=False) as client:
+            response = client.get(f'{self.base_url}/uploads', params={'action': 'getPolicy', 'model': model},
+                                  headers=self._auth())
+            if response.status_code != 200:
+                raise self._http_error('upload policy', response)
+            policy = response.json()['data']
+            key = f"{policy['upload_dir']}/{uuid4().hex}-{name}"
+            with open(path, 'rb') as audio:
+                uploaded = client.post(policy['upload_host'], data={
+                    'OSSAccessKeyId': policy['oss_access_key_id'], 'Signature': policy['signature'],
+                    'policy': policy['policy'], 'x-oss-object-acl': policy['x_oss_object_acl'],
+                    'x-oss-forbid-overwrite': policy['x_oss_forbid_overwrite'], 'key': key,
+                    'success_action_status': '200'}, files={'file': (name, audio)})
+            if uploaded.status_code != 200:
+                raise ProviderError(f'Aliyun temporary storage upload: HTTP {uploaded.status_code}',
+                                    provider=self.PROVIDER_NAME, status_code=uploaded.status_code)
+        logger.info('Aliyun ASR: audio staged on Model Studio temporary storage')
+        return f'oss://{key}'
 
     @staticmethod
     def _cleanup(storage, locator):
@@ -215,16 +258,19 @@ class AliyunASRConnector(BaseTranscriptionConnector):
                     output.write(chunk)
             if not size:
                 raise TranscriptionError('Aliyun ASR: empty audio file')
-            storage, locator, url = self._stage(str(path), request)
+            model = request.model if request.model in MODELS else self.model
+            storage, locator, url = self._stage(str(path), request, model)
         staging = getattr(locator, 'raw', None)
         # Saved before sending: when no answer arrives, DashScope may still have
         # accepted the task, and a retry of this job must not submit it again.
         save_task({'submitting': True, 'staging_locator': staging})
-        payload = {'model': request.model if request.model in MODELS else self.model,
-                   'input': {'file_urls': [url]}, 'parameters': params}
+        payload = {'model': model, 'input': {'file_urls': [url]}, 'parameters': params}
+        headers = {'X-DashScope-Async': 'enable'}
+        if url.startswith('oss://'):
+            headers['X-DashScope-OssResourceResolve'] = 'enable'   # 百炼临时存储的地址
         try:
             response = client.post(f'{self.base_url}/services/audio/asr/transcription', json=payload,
-                                   headers=self._auth(**{'X-DashScope-Async': 'enable'}))
+                                   headers=self._auth(**headers))
         except httpx.HTTPError:
             raise TranscriptionError('Aliyun ASR network error during submission. The submission was not retried; '
                                      'DashScope may have accepted it. Check the Model Studio console before '
@@ -233,7 +279,8 @@ class AliyunASRConnector(BaseTranscriptionConnector):
             if 400 <= response.status_code < 500:
                 # A definite rejection: nothing was accepted.
                 save_task(None)
-                self._cleanup(storage, locator)
+                if storage:
+                    self._cleanup(storage, locator)
             raise self._http_error('submit', response)
         try:
             task_id = response.json()['output']['task_id']

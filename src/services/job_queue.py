@@ -14,7 +14,7 @@ import json
 import threading
 import time
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional, Dict, Any, List
 from contextlib import contextmanager
 
@@ -29,6 +29,9 @@ SUMMARY_WORKERS = int(os.environ.get('SUMMARY_QUEUE_WORKERS', '2'))
 INDEX_WORKERS = int(os.environ.get('INDEX_QUEUE_WORKERS', '1'))
 CONVERT_WORKERS = int(os.environ.get('CONVERT_QUEUE_WORKERS', '2'))
 MAX_RETRIES = int(os.environ.get('JOB_MAX_RETRIES', '3'))
+# 录音暂时传不到转写服务（错误带 defer=True，比如 COS 和百炼临时存储都欠费）时：隔多久再试、最多等多久。
+DEFER_SECONDS = int(os.environ.get('JOB_DEFER_SECONDS', '600'))
+DEFER_MAX_HOURS = float(os.environ.get('JOB_DEFER_MAX_HOURS', '168'))
 POLL_INTERVAL = 1.0  # seconds between checking for new jobs
 
 # Job type categories.
@@ -360,7 +363,9 @@ class FairJobQueue:
 
         queued = ProcessingJob.query.filter(
             ProcessingJob.status == 'queued',
-            ProcessingJob.job_type.in_(job_types)
+            ProcessingJob.job_type.in_(job_types),
+            # 延后重试的任务到点才领（_defer）
+            (ProcessingJob.not_before.is_(None)) | (ProcessingJob.not_before <= datetime.utcnow()),
         ).order_by(ProcessingJob.created_at, ProcessingJob.id).all()
         if not queued:
             return []
@@ -397,6 +402,28 @@ class FairJobQueue:
     def jobs_for_queue(self, queue_name: str) -> list:
         """Job types that run on the named queue (see module helper)."""
         return jobs_for_queue(queue_name)
+
+    def _defer(self, job_id: int, recording_id: int, error: Exception) -> bool:
+        """把任务放回队列，DEFER_SECONDS 后再领；不扣重试次数，会议显示排队中和原因。
+
+        任务建了超过 DEFER_MAX_HOURS 还在等，就返回 False，按普通失败处理（会议标失败，可手动重新处理）。
+        """
+        from src.database import db
+        from src.models import ProcessingJob, Recording
+
+        job = db.session.get(ProcessingJob, job_id)
+        if job is None or datetime.utcnow() - job.created_at > timedelta(hours=DEFER_MAX_HOURS):
+            return False
+        job.status = 'queued'
+        job.started_at = None
+        job.not_before = datetime.utcnow() + timedelta(seconds=DEFER_SECONDS)
+        job.error_message = str(error)[:1000]
+        recording = db.session.get(Recording, recording_id)
+        if recording and recording.status == 'PROCESSING':
+            recording.status = 'QUEUED'
+        db.session.commit()
+        logger.warning(f"Job {job_id} deferred for {DEFER_SECONDS}s: {describe_error(error)}")
+        return True
 
     def _is_permanent_error(self, error_str: str) -> bool:
         """Delegate to src.services.error_classification.is_permanent_error.
@@ -582,6 +609,10 @@ class FairJobQueue:
                 # traceback at DEBUG.
                 log_failure(logger, logging.ERROR, f"Job {job_id} ({job_type}) for recording {recording_id} failed",
                             e, traceback=True)
+
+                # 录音暂时传不到转写服务：不算失败，稍后自动再试（录音在服务器上，不丢）
+                if getattr(e, 'defer', False) and self._defer(job_id, recording_id, e):
+                    return
 
                 # Check if this is a permanent error that shouldn't be retried
                 is_permanent_error = getattr(e, 'permanent', False) or self._is_permanent_error(error_str)
