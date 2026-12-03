@@ -70,6 +70,79 @@ class ConversionResult:
         return self.final_size / (1024 * 1024)
 
 
+# 会议录音的「语音压缩」：压大小不压音质。单声道（会议录音左右声道基本一样）、保留原采样率（最高 48k）、
+# AAC 64kbps（人声听不出差别，手机和浏览器都能直接播、能拖动），只在明显变小（或 webm 拖不动）时才转。
+SPEECH_COMPRESS = os.environ.get('AUDIO_SPEECH_COMPRESS', 'true').lower() == 'true'
+SPEECH_BITRATE = os.environ.get('AUDIO_SPEECH_BITRATE', '64k')
+SPEECH_MIN_SAVING = 0.2   # 估算省不到 20% 就不动原文件
+
+
+def _bitrate_bps(value):
+    value = str(value).strip().lower()
+    return int(float(value[:-1]) * 1000) if value.endswith('k') else int(value)
+
+
+def compress_speech(filepath: str, codec_info: Optional[dict] = None, delete_original: bool = True):
+    """把会议录音压成单声道 AAC（.m4a）。返回 (输出路径, mime, 是否转了)。
+
+    不该转（关了、有视频、探测不到时长、省不了多少）就原样返回 (filepath, None, False)。
+    转完会核对时长，对不上就丢掉新文件、保留原文件。
+    """
+    if not SPEECH_COMPRESS:
+        return filepath, None, False
+    if codec_info is None:
+        try:
+            codec_info = get_codec_info(filepath, timeout=10)
+        except FFProbeError as e:
+            logger.warning(f"Speech compression skipped for {loggable_path(filepath)}: probe failed ({loggable_error(e, filepath)})")
+            return filepath, None, False
+    duration = codec_info.get('duration') or 0
+    if codec_info.get('has_video') or not codec_info.get('audio_codec') or duration <= 0:
+        return filepath, None, False
+
+    size = os.path.getsize(filepath)
+    target_bps = _bitrate_bps(SPEECH_BITRATE)
+    estimated = duration * target_bps / 8 * 1.02
+    container = {p.strip().lower() for p in (codec_info.get('format_name') or '').split(',')}
+    webm = bool(container & {'webm', 'matroska'})
+    if not webm and estimated > size * (1 - SPEECH_MIN_SAVING):
+        logger.info(f"Speech compression skipped for {loggable_path(filepath)}: already small "
+                    f"({size / 1024 / 1024:.1f}MB for {duration / 60:.0f} min)")
+        return filepath, None, False
+
+    rate = codec_info.get('sample_rate')
+    try:
+        rate = min(int(rate), 48000) if rate else 48000
+    except (TypeError, ValueError):
+        rate = 48000
+    output = os.path.splitext(filepath)[0] + '_speech.m4a'
+    from src.utils.ffmpeg_utils import _run_ffmpeg_command
+    try:
+        _run_ffmpeg_command(['ffmpeg', '-hide_banner', '-nostdin', '-y', '-i', filepath, '-vn', '-map', '0:a:0',
+                             '-ac', '1', '-ar', str(rate), '-c:a', 'aac', '-b:a', SPEECH_BITRATE,
+                             '-movflags', '+faststart', output],
+                            f"Speech compression of {os.path.basename(filepath)}")
+        new_info = get_codec_info(output, timeout=10)
+        new_duration = new_info.get('duration') or 0
+        if abs(new_duration - duration) > max(2.0, duration * 0.01):
+            raise FFmpegError(f'duration changed {duration:.1f}s -> {new_duration:.1f}s')
+    except Exception as e:
+        if os.path.exists(output):
+            os.remove(output)
+        if isinstance(e, FFmpegNotFoundError):
+            raise
+        logger.warning(f"Speech compression failed for {loggable_path(filepath)}, keeping the original: "
+                       f"{loggable_error(e, filepath)}")
+        return filepath, None, False
+
+    new_size = os.path.getsize(output)
+    logger.info(f"Speech compression {loggable_path(filepath)}: {size / 1024 / 1024:.1f}MB -> "
+                f"{new_size / 1024 / 1024:.1f}MB ({describe_size_change(size, new_size)})")
+    if delete_original:
+        os.remove(filepath)
+    return output, 'audio/mp4', True
+
+
 def get_supported_codecs(needs_chunking: bool = False, connector_specs: Optional[Any] = None) -> Set[str]:
     """
     Get the set of supported audio codecs.
@@ -154,6 +227,13 @@ def convert_if_needed(
     # Get original file size
     original_size = os.path.getsize(filepath)
     if getattr(connector_specs, 'preserve_original_audio', False):
+        # 转写服务收原始音频（阿里云）：不按转写要求转码，只做会议录音的语音压缩。
+        output, mime, compressed = compress_speech(filepath, codec_info=codec_info, delete_original=delete_original)
+        if compressed:
+            return ConversionResult(
+                output_path=output, mime_type=mime, was_converted=False, was_compressed=True,
+                original_size=original_size, final_size=os.path.getsize(output),
+                original_codec=(codec_info or {}).get('audio_codec'), final_codec='aac')
         from src.utils.mime import guess_media_type
         return ConversionResult(
             output_path=filepath,

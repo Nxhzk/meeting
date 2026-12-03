@@ -350,6 +350,15 @@ def stitch_recording_session(session_id: str) -> Tuple[int, str, dict]:
     else:
         _assemble_session_audio(chunk_paths, final_path, session.mime_type)
 
+    # 会议录音的语音压缩（压大小不压音质）：手机原生录音本来就小，会原样保留；浏览器录的 webm 转成能拖动的 m4a。
+    try:
+        from src.utils.audio_conversion import compress_speech
+        final_path, _, compressed = compress_speech(final_path, delete_original=True)
+        if compressed:
+            final_filename = os.path.basename(final_path)
+    except Exception as e:
+        logger.warning(f"Speech compression after stitching session {session_id} skipped: {e}")
+
     file_size = os.path.getsize(final_path)
 
     # Validate the stitched output before claiming success. ffmpeg can
